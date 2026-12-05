@@ -26,8 +26,9 @@ def render_lut(name, rows):
 
 def gray_rows(vcom):
     # Register loader at 0x42094C1C and table generator at 0x4215C8BC.
-    # Each row has seven 6-byte groups. Only the first and the first byte of
-    # the second group are set by the stock generator.
+    # KW mode has six 7-byte groups: group repeat, four level/frame phases,
+    # state-1 repeat, state-2 repeat. Only the first group is set here;
+    # its seventh byte repeats state 2, not the start of a second group.
     def row(drive, last_drive=0, last_length=0):
         return bytes([1, drive, 1, last_drive, last_length, 1, 1]).ljust(LUT_SIZE, b"\0")
 

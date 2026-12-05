@@ -1,6 +1,32 @@
 #include <HalDisplay.h>
 #include <HalGPIO.h>
 
+#if FREEINK_DEVICE_XUESU_300 && CROSSMUX_XUESU_PULSE_LAB
+bool HalDisplay::pulseLabBegin() { return freeink::xuesuPulseLabBegin(); }
+bool HalDisplay::pulseLabConfigure(const xuesuPulseLab::Config& config) {
+  return freeink::xuesuPulseLabConfigure(config);
+}
+bool HalDisplay::pulseLabChartStep(uint8_t step) { return freeink::xuesuPulseLabChartStep(step); }
+bool HalDisplay::pulseLabFrontloadPlanes(uint8_t*& oldWire, uint8_t*& newWire) {
+  return freeink::xuesuPulseLabFrontloadPlanes(oldWire, newWire);
+}
+bool HalDisplay::pulseLabFrontloadStep(const uint8_t* oldWire, const uint8_t* newWire, size_t bytes, bool boosted) {
+  return freeink::xuesuPulseLabFrontloadStep(oldWire, newWire, bytes, boosted);
+}
+bool HalDisplay::pulseLabSubmit(const uint8_t* frame, size_t bytes, uint32_t* generation) {
+  return freeink::xuesuPulseLabSubmit(frame, bytes, generation);
+}
+bool HalDisplay::pulseLabPreviewTarget(const uint8_t* frame, size_t bytes) {
+  return freeink::xuesuPulseLabPreviewTarget(frame, bytes);
+}
+void HalDisplay::pulseLabPoll() { freeink::xuesuPulseLabPoll(); }
+void HalDisplay::pulseLabStop() { freeink::xuesuPulseLabStop(); }
+xuesuPulseLab::Status HalDisplay::pulseLabStatus() const { return freeink::xuesuPulseLabStatus(); }
+bool HalDisplay::pulseLabStockRefresh(const uint8_t* frame, size_t bytes, bool full) {
+  return freeink::xuesuPulseLabStockRefresh(frame, bytes, full);
+}
+#endif
+
 #if FREEINK_DEVICE_READPICO
 #include <BoardReadPico.h>
 #include <Logging.h>
@@ -162,6 +188,18 @@ void HalDisplay::returnFrameBufferStorage() { einkDisplay.returnBuildStorage(); 
 #if FREEINK_DEVICE_XUESU_300
 namespace freeink {
 void useXuesu300DifferentialGray();
+void setXuesu300RefreshProfile(XuesuRefreshProfile profile);
+bool beginXuesu300PagePrecharge();
+void cancelXuesu300PagePrecharge();
+}
+
+void HalDisplay::setXuesuRefreshProfile(XuesuRefreshProfile profile) { freeink::setXuesu300RefreshProfile(profile); }
+
+HalDisplay::XuesuPagePrecharge::XuesuPagePrecharge(bool enabled)
+    : active_(enabled && freeink::beginXuesu300PagePrecharge()) {}
+
+HalDisplay::XuesuPagePrecharge::~XuesuPagePrecharge() {
+  if (active_) freeink::cancelXuesu300PagePrecharge();
 }
 #endif
 

@@ -110,9 +110,8 @@ void ActivityManager::renderTaskLoop() {
   uint32_t idleGeneration = 0;
   while (true) {
     const bool foreground = ulTaskNotifyTake(pdTRUE, waitTicks) != 0;
-    // ponytail: one idle attempt per render, including cancellations and I/O
-    // failures; re-arm after quiet input only if measured cache hit rate needs it.
     waitTicks = portMAX_DELAY;
+    if (!foreground) idleRenderActive.store(true, std::memory_order_release);
     RenderLock lock;
     if (currentActivity && pendingAction.load() == PendingAction::None) {
       HalPowerManager::Lock powerLock;
@@ -122,17 +121,32 @@ void ActivityManager::renderTaskLoop() {
         const auto delayMs = currentActivity->idleRenderDelayMs();
         idleGeneration = idleRenderGeneration.load(std::memory_order_relaxed);
         display.setInverted(SETTINGS.screenInverted != 0);
+#if FREEINK_DEVICE_XUESU_300
+        display.setXuesuRefreshProfile(SETTINGS.xuesuRefreshProfile());
+#endif
         const uint32_t renderingVisit = screenVisit;
         currentActivity->render(std::move(lock));
         paintedVisit.store(renderingVisit, std::memory_order_release);
         if (delayMs != 0) waitTicks = pdMS_TO_TICKS(delayMs);
-      } else if (!idleRenderCancelled(idleGeneration)) {
-        currentActivity->renderIdle(idleGeneration);
+      } else {
+        if (!idleRenderCancelled(idleGeneration)) currentActivity->renderIdle(idleGeneration);
+        // A button release can interrupt even the foreground paint. Give the
+        // settled page a fresh quiet interval before retrying cancelled work.
+        const auto latest = idleRenderGeneration.load(std::memory_order_relaxed);
+        if (latest != idleGeneration && !idleRenderCancelled(latest)) {
+          idleGeneration = latest;
+          const auto delayMs = currentActivity->idleRenderDelayMs();
+          if (delayMs != 0) waitTicks = pdMS_TO_TICKS(delayMs);
+        }
       }
     }
     // An idle timeout must never acknowledge requestUpdateAndWait(): its
     // notification may have arrived while the idle callback was cancelling.
-    if (!foreground) continue;
+    if (!foreground) {
+      lock.unlock();
+      idleRenderActive.store(false, std::memory_order_release);
+      continue;
+    }
     TaskHandle_t waiter = nullptr;
     taskENTER_CRITICAL(&activityManagerSpinlock);
     waiter = waitingTaskHandle;
@@ -838,8 +852,27 @@ bool ActivityManager::isForegroundHomeShown() const {
          paintedVisit.load(std::memory_order_acquire) == screenVisit;
 }
 
+#if FREEINK_DEVICE_XUESU_300 && CROSSMUX_XUESU_PULSE_LAB
+bool ActivityManager::isXuesuPulseLabHomeShown() const {
+  if (pendingAction != PendingAction::None || !currentActivity) return false;
+  // goHome selects InxRecent for a tabbed theme. Other tabs also have status bars,
+  // so showsMainTabStatusBar alone cannot identify the intended boot parent.
+  if (currentActivity->name != "Home" && currentActivity->name != "InxRecent") return false;
+  return paintedVisit.load(std::memory_order_acquire) == screenVisit;
+}
+#endif
+
+void ActivityManager::interruptIdleRenderForRemote() {
+  cancelIdleRender();
+  if (idleRenderActive.load(std::memory_order_acquire)) {
+    // Let the cancelled preview restore the live framebuffer before testing the normal turn gate.
+    RenderLock waitForIdle;
+  }
+}
+
 bool ActivityManager::remoteShortcut(const bool readerMenu) {
   if (!isForegroundReader()) return false;
+  interruptIdleRenderForRemote();
   auto* reader = static_cast<ReaderActivity*>(currentActivity.get());
   if (!remoteTurnAccepted(reader->pageRendered.load(std::memory_order_acquire), RenderLock::peek(),
                           reader->inputOverPage())) {
@@ -850,6 +883,7 @@ bool ActivityManager::remoteShortcut(const bool readerMenu) {
 
 bool ActivityManager::remoteTurn(const bool forward, const bool chapter) {
   if (!isRemoteReaderContext() || mappedInput.hasRemoteClick()) return false;
+  interruptIdleRenderForRemote();
   auto* reader = isForegroundReader() ? static_cast<ReaderActivity*>(currentActivity.get()) : nullptr;
   if (!reader || reader->inputOverPage()) {
     return !chapter && remoteClick(forward ? RemoteButton::Next : RemoteButton::Previous);

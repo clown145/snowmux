@@ -76,6 +76,7 @@ int main(){
         functions = '\n'.join(method(source, name) for name in (
             'bool EpubReaderActivity::pageCacheEligible(',
             'ReaderPageCacheKey EpubReaderActivity::pageCacheKey(',
+            'int EpubReaderActivity::findPageCacheSlot(',
             'void EpubReaderActivity::freePageCache(',
             'void EpubReaderActivity::renderIdle(',
             'bool EpubReaderActivity::buildPageCacheSlot(',
@@ -87,13 +88,16 @@ int main(){
         begin = render.index('  const uint32_t missingCodepoint =')
         missing_glyph = render[begin:render.index('\n#else', begin)]
         program = r'''
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <vector>
 #include "ReaderPageCache.h"
 #include "CancelCheck.h"
+#include "boards/XuesuRefreshProfile.h"
 template<class F> struct ScopedCleanup {F fn;~ScopedCleanup(){fn();}};
 struct ImageBlock {static void releaseRenderCache() {}};
 int imageWarms=0;bool cancelImage=false;
@@ -107,10 +111,17 @@ struct Manager {
   bool isSwitchPending() const {return switching;}
   bool idleRenderCancelled(uint32_t) const {return cancelled || switching;}
 } activityManager;
+struct Clippings {
+  bool present=false;
+  bool hasClippings() const { return present; }
+} CLIPPINGS;
 struct Settings {
   uint8_t textAntiAliasing=1, readingBackgroundEnabled=0, orientation=0, fakeBold=0;
   uint8_t readingGuideLineEnabled=0, readingGuideLineStyle=0;
   int8_t readingGuideLineOffset=0;
+  bool grayReadingText=false;
+  XuesuRefreshProfile profile=XuesuRefreshProfile::Rapid;
+  XuesuRefreshProfile xuesuRefreshProfile() const {return profile;}
   ReaderRenderSpec spec;
 } SETTINGS;
 namespace memory {
@@ -128,6 +139,18 @@ ByteBuffer makePsramByteBufferUninitializedNoThrow(size_t n) {
 struct FontCacheManager {
   int clears=0;
   uint32_t missing=0;
+  bool wantsScan=false, scanning=false, prepared=false;
+  int scanned=0, prewarms=0, cancels=0, cancelScanAt=0;
+  bool needsPrewarmScan(int) const {return wantsScan;}
+  struct PrewarmScope {
+    FontCacheManager& fonts;
+    explicit PrewarmScope(FontCacheManager& f):fonts(f) {fonts.scanning=true; fonts.prepared=false;}
+    void cancelScan() {++fonts.cancels; fonts.scanning=false;}
+    void endScanAndPrewarm() {
+      if(fonts.scanning) {++fonts.prewarms; fonts.prepared=true; fonts.scanning=false;}
+    }
+    ~PrewarmScope() {endScanAndPrewarm();}
+  };
   void clearCache() {++clears;}
   void resetStats() {}
   uint32_t consumeMissingChineseCodepoint() {auto value=missing; missing=0; return value;}
@@ -155,17 +178,23 @@ struct GfxRenderer {
   struct FrameBufferLoan {explicit FrameBufferLoan(GfxRenderer&) {}};
   struct SyntheticBoldScope {SyntheticBoldScope(GfxRenderer&,uint8_t) {}};
 };
-constexpr int TAG_PageLine=1;
+constexpr int TAG_PageLine=1, TAG_PageBorderBox=5;
 int renders=0, cancelAt=0;
 struct Block {bool isEmpty() const {return false;} int getRubyShift(int) const {return 0;}};
 struct PageLine {
+  int tag=TAG_PageLine;
   int yPos=0;
   Block block;
   uint32_t missing=0;
-  int getTag() const {return TAG_PageLine;}
+  int getTag() const {return tag;}
   const Block* getBlock() const {return &block;}
   void render(GfxRenderer& renderer,int,int,int) {
-    renderer.frame[yPos]=static_cast<uint8_t>(renderer.mode+1);
+    auto& fonts=renderer.fonts;
+    if(fonts.scanning) {
+      if(++fonts.scanned==fonts.cancelScanAt) activityManager.cancelled=true;
+      return;
+    }
+    renderer.frame[yPos]=static_cast<uint8_t>(renderer.mode+1+(fonts.prepared ? 16 : 0));
     renderer.fonts.missing=missing;
     if (++renders == cancelAt) activityManager.cancelled=true;
   }
@@ -188,13 +217,14 @@ struct Page {
 };
 struct Section {
   int currentPage=4, pageCount=20, loads=0;
-  bool building=false, images=false, fail=false, cancelOnLoad=false;
+  bool building=false, images=false, borderBox=false, fail=false, cancelOnLoad=false;
   bool isBuilding() const {return building;}
   std::unique_ptr<Page> loadPage(int index) {
     ++loads;
     if(cancelOnLoad) activityManager.cancelled=true;
     if(fail) return {};
     auto p=std::make_unique<Page>(); p->images=images;
+    if(borderBox) p->elements.back()->tag=TAG_PageBorderBox;
     for(auto& line:p->elements) line->missing=0x4E00+index;
     return p;
   }
@@ -203,8 +233,12 @@ struct EpubReaderActivity {
   GfxRenderer renderer;
   std::unique_ptr<Section> section=std::make_unique<Section>();
   static constexpr int kPageCacheSlots=2;
+#if FREEINK_DEVICE_XUESU_300
+  memory::ByteBuffer pageCacheBase_[kPageCacheSlots],pageCacheStash_[1];
+#else
   memory::ByteBuffer pageCacheBase_[kPageCacheSlots],pageCacheLsb_[kPageCacheSlots],
       pageCacheMsb_[kPageCacheSlots],pageCacheStash_[kPageCacheSlots];
+#endif
   ReaderPageCache pageCache_[kPageCacheSlots];
   int pageCacheLiveSlot_=0;
   ReaderPageCacheKey renderedPageKey_;
@@ -220,6 +254,7 @@ struct EpubReaderActivity {
     assert(pageNumber >= 0 && pageNumber < static_cast<int>(section->pageCount));
   }
   bool pageCacheEligible() const;
+  int findPageCacheSlot(const ReaderPageCacheKey&) const;
   ReaderPageCacheKey pageCacheKey(int,int,int,int,int) const;
   void freePageCache();
   void renderIdle(uint32_t);
@@ -241,9 +276,12 @@ struct EpubReaderActivity {
 void reset() {
   assert(memory::live==0);
   memory::allocations=0; memory::failAt=0; memory::headroom=true;
-  activityManager={}; SETTINGS={}; renders=0; cancelAt=0;
+  activityManager={}; CLIPPINGS={}; SETTINGS={}; renders=0; cancelAt=0;
 }
 int main() {
+  constexpr int totalBuffers=FREEINK_DEVICE_XUESU_300 ? 3 : 8;
+  constexpr int firstBuffers=FREEINK_DEVICE_XUESU_300 ? 2 : 4;
+  constexpr int rendersPerSlot=FREEINK_DEVICE_XUESU_300 ? 3 : 9;
   reset();
   {
     EpubReaderActivity r;
@@ -253,13 +291,19 @@ int main() {
     assert(r.pageCache_[1].key.page==r.section->currentPage-1);
     assert(r.renderer.frame==original && r.renderer.mode==GfxRenderer::BW);
     assert(r.pageCacheMissingCodepoint_[0]==0x4E05 && r.pageCacheMissingCodepoint_[1]==0x4E03);
-    assert(memory::live==8 && memory::allocations==8);
+    assert(memory::live==totalBuffers && memory::allocations==totalBuffers);
+#if FREEINK_DEVICE_XUESU_300
+    for(const auto& slot:r.pageCacheBase_) assert(slot.get()[0]==1);
+#else
     for(int slot=0;slot<r.kPageCacheSlots;++slot)
       assert(r.pageCacheBase_[slot].get()[0]==1 && r.pageCacheLsb_[slot].get()[0]==2 && r.pageCacheMsb_[slot].get()[0]==3);
+#endif
     r.renderIdle(0); assert(r.section->loads==2);
     assert(r.consume() && r.pageCacheLiveSlot_==0 && r.missingGlyph(true)==0x4E05);
-    r.renderIdle(0); assert(memory::allocations==8);
+    r.renderIdle(0); assert(memory::allocations==totalBuffers);
+#if !FREEINK_DEVICE_XUESU_300
     assert(memory::chargedBytes==4*r.renderer.getBufferSize());
+#endif
     assert(r.consume(1,1,1,1,-1) && r.pageCacheLiveSlot_==1 && r.missingGlyph(true)==0x4E04);
     r.freePageCache(); assert(memory::live==0);
     for(const auto& slot:r.pageCache_) assert(slot.state==ReaderPageCache::State::Empty);
@@ -294,12 +338,35 @@ int main() {
   for(bool fail: {false,true}) {
     reset(); EpubReaderActivity r; r.section->images=!fail; r.section->fail=fail;
     for(int i=0;i<100;++i) r.renderIdle(0);
-    assert(r.section->loads==2 && memory::allocations==(fail?0:1));
+    assert(r.section->loads==2 && memory::allocations==(fail || FREEINK_DEVICE_XUESU_300 ? 0:1));
     for(const auto& slot:r.pageCache_) assert(slot.state==ReaderPageCache::State::Skipped);
     r.section->images=false; r.section->fail=false;
     assert(!r.consume()); r.renderIdle(0); assert(r.section->loads==4);
   }
   reset();
+#if FREEINK_DEVICE_XUESU_300
+  {EpubReaderActivity r; auto& fonts=r.renderer.fonts; fonts.wantsScan=true;
+   const auto original=r.renderer.frame; r.renderIdle(0);
+   assert(fonts.scanned==6 && fonts.prewarms==2 && !fonts.scanning && r.renderer.frame==original);
+   for(const auto& slot:r.pageCacheBase_) assert(slot.get()[0]==17);
+   assert(r.consume());}
+  reset();
+  {EpubReaderActivity r; auto& fonts=r.renderer.fonts; fonts.wantsScan=true; fonts.cancelScanAt=2;
+   const auto original=r.renderer.frame; r.renderIdle(0);
+   assert(fonts.scanned==2 && fonts.cancels==1 && fonts.prewarms==0 && !fonts.scanning);
+   assert(renders==0 && r.renderer.frame==original && !r.consume());}
+  reset();
+  {EpubReaderActivity r; r.section->borderBox=true; r.renderIdle(0);
+   assert(!r.consume() && memory::live==0);}
+  reset();
+  {EpubReaderActivity r; r.section->building=true; CLIPPINGS.present=true; r.renderIdle(0);
+   assert(r.section->loads==0 && memory::live==0);}
+  reset();
+  {EpubReaderActivity r; r.renderIdle(0); SETTINGS.grayReadingText=true; assert(!r.consume());}
+  for(auto profile: {XuesuRefreshProfile::Stock, XuesuRefreshProfile::Clear}) {
+    reset(); EpubReaderActivity r; r.renderIdle(0); SETTINGS.profile=profile; assert(!r.consume());
+  }
+#else
   {EpubReaderActivity r; r.section->images=true;auto original=r.renderer.frame;
    imageWarms=0;cancelImage=true;r.renderIdle(0);cancelImage=false;
    assert(imageWarms==1 && r.renderer.frame==original && r.renderer.mode==GfxRenderer::BW);
@@ -311,24 +378,27 @@ int main() {
   reset();
   {EpubReaderActivity r;r.section->images=true;memory::failAt=1;r.renderIdle(0);
    assert(!r.pageCacheFailed_ && memory::live==0);}
+#endif
   // Interrupt in each plane and at every element boundary; scratch never leaks.
-  for(int element=1;element<=18;++element) {
+  for(int element=1;element<=2*rendersPerSlot;++element) {
     reset(); EpubReaderActivity r; const auto original=r.renderer.frame;
     r.renderer.mode=GfxRenderer::GRAYSCALE_MSB;
     cancelAt=element; r.renderIdle(0);
-    assert(r.pageCache_[(element-1)/9].state!=ReaderPageCache::State::Ready);
+    assert(r.pageCache_[(element-1)/rendersPerSlot].state!=ReaderPageCache::State::Ready);
     assert(r.renderer.frame==original && r.renderer.mode==GfxRenderer::GRAYSCALE_MSB);
     assert(renders==element);
-    assert(r.renderer.fonts.clears==(element<=9 ? 2 : 4));
+    assert(r.renderer.fonts.clears==(element<=rendersPerSlot ? 2 : 4));
+    activityManager.cancelled=false; r.renderIdle(0);
+    for(const auto& slot:r.pageCache_) assert(slot.state==ReaderPageCache::State::Ready);
   }
   reset();
   {EpubReaderActivity r; activityManager.cancelled=true; r.renderIdle(0); assert(r.section->loads==0);}
   reset();
   {EpubReaderActivity r; r.section->cancelOnLoad=true; r.renderIdle(0); assert(memory::allocations==0);}
-  for(int fail=1;fail<=8;++fail) {
+  for(int fail=1;fail<=totalBuffers;++fail) {
     reset(); EpubReaderActivity r; memory::failAt=fail; r.renderIdle(0);
     assert(r.pageCacheFailed_ && memory::live==0 && !r.pageCacheEligible());
-    r.renderIdle(0); assert(r.section->loads==(fail<=4 ? 1 : 2));
+    r.renderIdle(0); assert(r.section->loads==(fail<=firstBuffers ? 1 : 2));
   }
   reset();
   {EpubReaderActivity r; memory::headroom=false; r.renderIdle(0); assert(r.pageCacheFailed_ && memory::live==0);}
@@ -337,7 +407,7 @@ int main() {
    assert(r.pageCache_[0].state==ReaderPageCache::State::Ready && r.pageCache_[1].state==ReaderPageCache::State::Ready);}
   reset();
   {EpubReaderActivity r; r.section->currentPage=0; r.renderedPageKey_=r.pageCacheKey(0,1,1,1,1);
-   r.renderIdle(0); assert(r.section->loads==1 && memory::allocations==4);}
+   r.renderIdle(0); assert(r.section->loads==1 && memory::allocations==firstBuffers);}
   reset();
   {EpubReaderActivity r; r.section->currentPage=19; r.renderedPageKey_=r.pageCacheKey(19,1,1,1,1);
    r.renderIdle(0); assert(r.section->loads==1 && r.pageCache_[1].key.page==18);}
@@ -346,12 +416,16 @@ int main() {
   reset();
 }
 '''
-        run_cpp(program, (ROOT / 'src/activities/reader', ROOT / 'lib/Epub', ROOT / 'lib/Memory'))
+        for xuesu in (0, 1):
+            with self.subTest(xuesu=xuesu):
+                run_cpp(program, (ROOT / 'include', ROOT / 'src/activities/reader', ROOT / 'lib/Epub', ROOT / 'lib/Memory'),
+                        defines=(f'FREEINK_DEVICE_XUESU_300={xuesu}', f'FREEINK_DEVICE_READPICO={1-xuesu}'))
 
-    def test_readpico_input_cancellation_on_hardware_and_simulator(self):
+    def test_predictive_reader_input_cancellation_on_hardware_and_simulator(self):
         source = (ROOT / 'src/main.cpp').read_text()
-        begin = source.index('  // Cancel before any handler can wait for the framebuffer lock.')
-        end = source.index('\n#endif', source.index('    activityManager.cancelIdleRender();', begin))
+        anchor = source.index('  // Cancel before any handler can wait for the framebuffer lock.')
+        begin = source.rindex('\n#if ', 0, anchor) + 1
+        end = source.index('\n#endif', source.index('    activityManager.cancelIdleRender();', anchor)) + len('\n#endif')
         production = source[begin:end]
         program = r'''
 #include <cassert>
@@ -383,13 +457,16 @@ int main() {
   }
 }
 '''
-        for emulated in (0, 1):
-            with self.subTest(emulated=emulated):
-                run_cpp(f'#define CROSSPOINT_EMULATED {emulated}\n' + program)
+        for xuesu in (0, 1):
+            for emulated in (0, 1):
+                with self.subTest(xuesu=xuesu, emulated=emulated):
+                    run_cpp(program, defines=(f'CROSSPOINT_EMULATED={emulated}', f'FREEINK_DEVICE_XUESU_300={xuesu}',
+                                              f'FREEINK_DEVICE_READPICO={1-xuesu}'))
 
     def test_render_task_priorities_and_waiter(self):
         source = (ROOT / 'src/activities/ActivityManager.cpp').read_text()
         loop = method(source, 'void ActivityManager::renderTaskLoop(')
+        remote = method(source, 'void ActivityManager::interruptIdleRenderForRemote(')
         header = (ROOT / 'src/activities/ActivityManager.h').read_text()
         cancellation = '\n'.join(method(header, name) for name in (
             'void cancelIdleRender(', 'bool idleRenderCancelled('))
@@ -413,7 +490,8 @@ std::vector<int> wakes;
 std::vector<unsigned> waits;
 struct Settings {int screenInverted=0;} SETTINGS;
 struct Display {void setInverted(bool) {}} display;
-struct RenderLock { ~RenderLock() {} };
+int locksTaken=0;
+struct RenderLock {RenderLock(){++locksTaken;} void unlock(){} ~RenderLock() {}};
 struct HalPowerManager {struct Lock {~Lock() {}};};
 struct ActivityManager;
 ActivityManager* manager;
@@ -431,6 +509,7 @@ struct ActivityManager {
   enum class PendingAction {None,Push};
   std::atomic<PendingAction> pendingAction{PendingAction::None};
   std::atomic<uint32_t> idleRenderGeneration{0};
+  std::atomic<bool> idleRenderActive{false};
   uint32_t screenVisit=0;
   std::atomic<uint32_t> paintedVisit{0};
   std::unique_ptr<Activity> currentActivity=std::make_unique<Activity>();
@@ -439,9 +518,11 @@ struct ActivityManager {
   bool isSwitchPending() const {return pendingAction!=PendingAction::None;}
 ''' + cancellation + r'''
   void renderTaskLoop();
+  void interruptIdleRenderForRemote();
 };
 void Activity::render(RenderLock&&) {++renders; if(cancelDuringRender) ++manager->idleRenderGeneration;}
 void Activity::renderIdle(uint32_t) {
+  assert(manager->idleRenderActive);
   ++idles;
   if(queueWaiterDuringIdle) {manager->waitingTaskHandle=manager; ++manager->idleRenderGeneration;}
 }
@@ -450,12 +531,17 @@ unsigned ulTaskNotifyTake(bool,unsigned wait) {
   if(cursor==static_cast<int>(wakes.size())) throw Stop{};
   return wakes[cursor++];
 }
-''' + loop + r'''
+''' + loop + '\n' + remote + r'''
 void run(ActivityManager& m,std::vector<int> events) {
   manager=&m; wakes=events; waits.clear(); cursor=0; notifications=0;
   try {m.renderTaskLoop();} catch(Stop&) {}
+  assert(!m.idleRenderActive);
 }
 int main() {
+  {ActivityManager m; const int before=locksTaken;
+   m.interruptIdleRenderForRemote(); assert(m.idleRenderGeneration==1 && locksTaken==before);
+   m.idleRenderActive=true; m.interruptIdleRenderForRemote();
+   assert(m.idleRenderGeneration==2 && locksTaken==before+1);}
   {ActivityManager m; m.screenVisit=17; run(m,{1,0});
    assert(m.paintedVisit.load()==17);
    assert(m.currentActivity->renders==1 && m.currentActivity->idles==1);
@@ -464,6 +550,9 @@ int main() {
    assert(m.currentActivity->renders==2 && m.currentActivity->idles==1);}
   {ActivityManager m; m.currentActivity->cancelDuringRender=true; run(m,{1,0});
    assert(m.currentActivity->idles==0);}
+  {ActivityManager m; m.currentActivity->cancelDuringRender=true; run(m,{1,0,0});
+   assert(m.currentActivity->idles==1);
+   assert((waits==std::vector<unsigned>{portMAX_DELAY,400,400,portMAX_DELAY}));}
   {ActivityManager m; m.currentActivity->queueWaiterDuringIdle=true; run(m,{1,0});
    assert(notifications==0 && m.waitingTaskHandle==&m);}
   {ActivityManager m; m.currentActivity->queueWaiterDuringIdle=true; run(m,{1,0,1});

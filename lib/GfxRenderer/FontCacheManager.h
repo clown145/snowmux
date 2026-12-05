@@ -55,6 +55,10 @@ class FontCacheManager {
     explicit PrewarmScope(FontCacheManager& manager);
     ~PrewarmScope();
     void endScanAndPrewarm();
+    // Abandon a speculative scan without loading partially collected glyphs on scope exit.
+    void cancelScan() {
+      if (manager_) manager_->scanMode_ = ScanMode::None;
+    }
     PrewarmScope(PrewarmScope&& other) noexcept;
     PrewarmScope& operator=(PrewarmScope&&) = delete;
     PrewarmScope(const PrewarmScope&) = delete;

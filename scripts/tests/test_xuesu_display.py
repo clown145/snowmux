@@ -43,7 +43,7 @@ int main() {
 }
 ''', include_dirs=[gfx])
 
-    def test_gray_plane_encoding_and_bw_recovery(self):
+    def run_panel_program(self, body):
         display = ROOT / 'freeink-sdk/libs/display/FreeInkDisplay'
         with TemporaryDirectory(prefix='xuesu-panel-') as directory:
             fake = Path(directory)
@@ -53,12 +53,14 @@ int main() {
 inline constexpr int LOW = 0, HIGH = 1;
 int digitalRead(int);
 uint32_t millis();
+uint32_t micros();
 void delay(uint32_t);
 ''')
             (fake / 'SPI.h').write_text('struct SPISettings {};\n')
             (fake / 'Logging.h').write_text('''
 #define LOG_ERR(...) ((void)0)
-#define LOG_DBG(tag, format, kind, elapsed) ((void)(kind), (void)(elapsed))
+inline void recordPanelLog(const char*, const char*, ...) {}
+#define LOG_DBG recordPanelLog
 ''')
             (fake / 'esp_heap_caps.h').write_text('''
 #pragma once
@@ -67,20 +69,24 @@ inline constexpr unsigned MALLOC_CAP_SPIRAM = 1, MALLOC_CAP_INTERNAL = 2, MALLOC
 inline size_t heapSize = 8 * 1024 * 1024;
 inline size_t heap_caps_get_free_size(unsigned) { return heapSize; }
 inline size_t heap_caps_get_largest_free_block(unsigned) { return heapSize; }
-inline void* heap_caps_malloc(size_t size, unsigned) { return std::malloc(size); }
-inline void* heap_caps_calloc(size_t count, size_t size, unsigned) { return std::calloc(count, size); }
+inline void* heap_caps_malloc(size_t size, unsigned) { return size <= heapSize ? std::malloc(size) : nullptr; }
+inline void* heap_caps_calloc(size_t count, size_t size, unsigned) {
+  return count * size <= heapSize ? std::calloc(count, size) : nullptr;
+}
 ''')
             (fake / 'Xuesu300StockLut.generated.h').write_text('''
 #include <cstdint>
 // Distinct markers to check which generated waveform bank the driver uploads.
 inline constexpr uint8_t stockFullLut[5][42]{{11}};
-inline constexpr uint8_t stockFastLut[5][42]{{22}};
+inline constexpr uint8_t stockFastLut[5][42]{{22, 0x14}, {1, 0x14}, {1, 0x94}, {1, 0x54}, {1, 0x14}};
 inline constexpr uint8_t stockGrayFirstLut[5][42]{{33}};
 inline constexpr uint8_t stockGraySecondLut[5][42]{{44}};
 ''')
             run_cpp(r'''
 #include <PanelDriver.h>
 #include <esp_heap_caps.h>
+#include "boards/XuesuRefreshProfile.h"
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <vector>
@@ -88,30 +94,53 @@ inline constexpr uint8_t stockGraySecondLut[5][42]{{44}};
 namespace freeink {
 PanelDriver& xuesu300PanelDriver();
 void useXuesu300DifferentialGray();
+void setXuesu300RefreshProfile(XuesuRefreshProfile profile);
+void seedXuesu300PanelBaseline(const uint8_t* framebuffer);
+bool beginXuesu300PagePrecharge();
+void cancelXuesu300PagePrecharge();
 }
 using namespace freeink;
 
-struct Command { uint8_t code; std::vector<uint8_t> bytes; };
+struct Command { uint8_t code; std::vector<uint8_t> bytes; uint32_t spiHz; bool busy; };
 std::vector<Command> trace;
 uint32_t now = 0;
+uint32_t busyFrom = 0;
 uint32_t busyUntil = 0;
+uint32_t powerOnLag = 0;
+uint32_t powerOnMs = 2;
+uint32_t powerOffMs = 2;
+bool resetClearsBusy = true;
+unsigned resets = 0;
 int activations = 0;
 int holdBusyAt = 0;
+int skipBusyAt = 0;
 
 uint32_t millis() { return now; }
+uint32_t micros() { return now * 1000; }
 void delay(uint32_t ms) { now += ms; }
-int digitalRead(int) { return now < busyUntil ? LOW : HIGH; }
+int digitalRead(int) { return now >= busyFrom && now < busyUntil ? LOW : HIGH; }
 
 EpdBus::~EpdBus() = default;
-void EpdBus::begin(const EpdPins&, uint32_t, BusyPolarity polarity, int8_t, int8_t) { _busy = polarity; }
-void EpdBus::reset(uint16_t) { busyUntil = now; }
-void EpdBus::cmd(uint8_t value) { trace.push_back({value, {}}); }
+void EpdBus::begin(const EpdPins& pins, uint32_t hz, BusyPolarity polarity, int8_t, int8_t) {
+  _pins = pins; _spiHz = hz; _busy = polarity;
+}
+void EpdBus::reset(uint16_t settleMs) { ++resets; now += 30 + settleMs; if (resetClearsBusy) busyUntil = now; }
+void activate() {
+  ++activations;
+  busyFrom = now;
+  busyUntil = now + (activations == holdBusyAt ? 20'000 : activations == skipBusyAt ? 0 : 2);
+}
+void EpdBus::cmd(uint8_t value) {
+  trace.push_back({value, {}, _spiHz, digitalRead(0) == LOW});
+  if (value == 0x12) activate();
+  if (value == 0x04) { busyFrom = now + powerOnLag; busyUntil = busyFrom + powerOnMs; }
+  if (value == 0x02) { busyFrom = now; busyUntil = now + powerOffMs; }
+}
 void EpdBus::data(uint8_t value) {
   trace.back().bytes.push_back(value);
   if (trace.back().code == 0x17) {
     assert(value == 0xa5);
-    ++activations;
-    busyUntil = now + (activations == holdBusyAt ? 20'000 : 2);
+    activate();
   }
 }
 void EpdBus::data(const uint8_t* data, uint16_t size) {
@@ -132,11 +161,43 @@ std::vector<std::vector<uint8_t>> payloads(uint8_t code) {
   return result;
 }
 
+// Decode UC8276C group repeats, paired phase repeats and selector bits in wire
+// order. Check the panel's active scan budget without depending on LUT layout.
+std::vector<uint8_t> scans(int bank) {
+  const auto uploads = payloads(0x20 + bank);
+  assert(uploads.size() == 1 && uploads[0].size() == 42);
+  const auto& lut = uploads[0];
+  std::vector<uint8_t> levels;
+  for (size_t group = 0; group < lut.size(); group += 7) {
+    for (int repeat = 0; repeat < lut[group]; ++repeat) {
+      for (int pair = 0; pair < 2; ++pair) {
+        for (int rep = 0; rep < lut[group + 5 + pair]; ++rep) {
+          for (int half = 0; half < 2; ++half) {
+            const auto phase = lut[group + 1 + 2 * pair + half];
+            levels.insert(levels.end(), phase & 63, phase >> 6);
+          }
+        }
+      }
+    }
+  }
+  return levels;
+}
+
 int main() {
   auto& driver = xuesu300PanelDriver();
   EpdBus bus;
   bus.begin({}, driver.spiHz(), driver.busyPolarity());
   driver.begin(bus);
+''' + body + r'''
+}
+''', include_dirs=(fake, ROOT / 'include', ROOT / 'lib/Memory'),
+                    system_include_dirs=(display / 'include', display / 'src/driver'),
+                    defines=('FREEINK_DEVICE_XUESU_300=1', 'BOARD_HAS_PSRAM=1'),
+                    extra_sources=(ROOT / 'src/bringup/Xuesu300PanelDriver.cpp',))
+
+    def test_gray_plane_encoding_and_bw_recovery(self):
+        self.run_panel_program(r'''
+  setXuesu300RefreshProfile(XuesuRefreshProfile::Stock);
   assert(driver.grayscaleCapabilities(GrayscaleMode::Absolute).encoding == GrayscaleEncoding::AbsolutePlanes);
   assert(!driver.grayscaleCapabilities(GrayscaleMode::Overlay).supported());
 
@@ -279,11 +340,378 @@ int main() {
   trace.clear();
   driver.display(bus, white.data(), nullptr, RefreshMode::Fast, false);
   assert(driver.opticalState() == OpticalState::Bw && payloads(0x20)[0][0] == 11);
-}
-''', include_dirs=(fake, ROOT / 'include', ROOT / 'lib/Memory'),
-                    system_include_dirs=(display / 'include', display / 'src/driver'),
-                    defines=('FREEINK_DEVICE_XUESU_300=1', 'BOARD_HAS_PSRAM=1'),
-                    extra_sources=(ROOT / 'src/bringup/Xuesu300PanelDriver.cpp',))
+''')
+
+    def test_adaptive_fast_static_pages_through_panel_entry_points(self):
+        self.run_panel_program(r'''
+  setXuesu300RefreshProfile(XuesuRefreshProfile::Clear);
+  std::array<uint8_t, 15'000> page;
+  page.fill(0xff);
+  const auto show = [&](RefreshMode mode) {
+    trace.clear();
+    driver.displayWithContext(bus, page.data(), nullptr, mode, false, RefreshContext::ContinuousReading);
+  };
+  const auto singlePlane = [](int cmd) {
+    const auto planes = payloads(cmd);
+    assert(planes.size() == 1 && planes[0].size() == 15'000);
+    return planes[0];
+  };
+  const auto settled = [&](bool boost) {
+    const size_t count = boost ? 48 : 40;
+    assert(driver.displayCommitted() && driver.opticalState() == OpticalState::Bw);
+    assert(payloads(0x17).size() == 1 && payloads(0x02).size() == 1);
+    assert(payloads(0x30).back() == std::vector<uint8_t>{0x1f});
+    assert(scans(0) == std::vector<uint8_t>(count, 0));
+    assert(scans(1) == std::vector<uint8_t>(count, 0));
+    const auto black = scans(3), white = scans(4);
+    assert(black.size() == count && white.size() == count);
+    assert(std::count(black.begin(), black.end(), 1) == 30 && std::count(black.begin(), black.end(), 2) == 0);
+    assert(std::count(white.begin(), white.end(), 2) == 40 && std::count(white.begin(), white.end(), 1) == 0);
+    if (boost) {
+      const auto extended = scans(2);
+      assert(extended.size() == count && std::count(extended.begin(), extended.end(), 2) == 40);
+      assert(std::all_of(extended.begin(), extended.begin() + 16, [](int s) { return s == 2; }));
+      assert(std::all_of(extended.begin() + 16, extended.begin() + 24, [](int s) { return s == 0; }));
+      assert(std::all_of(white.begin() + 8, white.begin() + 16, [](int s) { return s == 0; }));
+    }
+  };
+
+  // Unknown optical state first needs a clean baseline. A selected fast turn
+  // must settle without a further callback even when the caller is asynchronous.
+  show(RefreshMode::Fast);
+  assert(driver.displayCommitted() && payloads(0x20)[0][0] == 11);
+  page[0] = 0x7f;
+  page.back() = 0xfe;
+  trace.clear();
+  assert(!driver.displayStartWithContext(bus, page.data(), nullptr, RefreshMode::Fast, false,
+                                         RefreshContext::ContinuousReading));
+  settled(false);
+  auto old = singlePlane(0x10), next = singlePlane(0x13);
+  assert(old == std::vector<uint8_t>(15'000, 0xff));
+  assert(next.front() == 0x7f && next.back() == 0xfe);
+  assert(std::all_of(next.begin() + 1, next.end() - 1, [](int p) { return p == 0xff; }));
+  show(RefreshMode::Fast);
+  assert(trace.empty());
+
+  // Window refreshes supply the whole current framebuffer. Include a
+  // black-to-white, a white-to-black and an unchanged black in one request.
+  page[0] = 0xbf;
+  trace.clear();
+  driver.displayWindow(bus, page.data(), nullptr, 0, 0, 8, 1, false);
+  settled(false);
+  old = singlePlane(0x10);
+  next = singlePlane(0x13);
+  assert(old.back() == 0xfe && next.back() == 0xfc);
+  assert(old.front() == 0xff && next.front() == 0xff);
+
+  // Exactly 5,000 mature black pixels return to white. A previously white
+  // pixel turning black in the same activation still gets the ordinary B30.
+  page.fill(0xff);
+  std::fill_n(page.begin(), 625, 0);
+  show(RefreshMode::Full);
+  assert(payloads(0x20)[0][0] == 11);
+  delay(1000);
+  page.fill(0xff);
+  page.back() = 0xfe;
+  show(RefreshMode::Fast);
+  settled(true);
+  old = singlePlane(0x10);
+  next = singlePlane(0x13);
+  assert(std::all_of(old.end() - 625, old.end(), [](int p) { return p == 0; }));
+  assert(std::all_of(next.end() - 625, next.end(), [](int p) { return p == 0xff; }));
+  assert(next.front() == 0x7f && old.front() == 0xff);
+  show(RefreshMode::Fast);
+  assert(trace.empty());
+
+  setXuesu300RefreshProfile(XuesuRefreshProfile::Stock);
+  page.back() = 0xff;
+  show(RefreshMode::Fast);
+  assert(driver.displayCommitted() && payloads(0x20)[0][0] == 22);
+  setXuesu300RefreshProfile(XuesuRefreshProfile::Clear);
+  page.back() = 0xfe;
+  show(RefreshMode::Half);
+  assert(driver.displayCommitted() && payloads(0x20)[0][0] == 11);
+  page.back() = 0xfd;
+  holdBusyAt = activations + 1;
+  show(RefreshMode::Fast);
+  assert(!driver.displayCommitted() && driver.opticalState() == OpticalState::Unknown);
+  show(RefreshMode::Fast);
+  assert(driver.displayCommitted() && payloads(0x20)[0][0] == 11);
+  show(RefreshMode::Fast);
+  assert(trace.empty());
+''')
+
+    def test_rapid_reader_waveform_and_warm_bus(self):
+        self.run_panel_program(r'''
+  // The first ordinary user request establishes the visible old frame. The
+  // next page can reuse the initialized controller with the panel powered off.
+  std::array<uint8_t, 15'000> page;
+  page.fill(0xff);
+  const auto show = [&](RefreshMode mode) {
+    trace.clear();
+    driver.displayWithContext(bus, page.data(), nullptr, mode, false, RefreshContext::ContinuousReading);
+    assert(driver.displayCommitted() && bus.spiHz() == 4'000'000);
+  };
+  const auto checkRapid = [&](bool extended) {
+    const size_t n = extended ? 16 : 12;
+    assert(scans(0) == std::vector<uint8_t>(n, 0));
+    assert(scans(1) == std::vector<uint8_t>(n, 0));
+    const auto black = scans(3), white = scans(4);
+    assert(black.size() == n && std::count(black.begin(), black.end(), 1) == 12);
+    assert(std::count(black.begin(), black.end(), 0) == static_cast<int>(n) - 12);
+    assert(white.size() == n && std::count(white.begin(), white.end(), 2) == 8);
+    assert(std::count(white.begin(), white.end(), 0) == static_cast<int>(n) - 8);
+    if (extended) assert(scans(2) == std::vector<uint8_t>(16, 2));
+    assert(payloads(0x30).back() == std::vector<uint8_t>{0x1f});
+    assert(payloads(0x50).back() == std::vector<uint8_t>{0xd7});
+    assert(payloads(0x10).size() == 1 && payloads(0x13).size() == 1);
+    assert(payloads(0x17).size() == 1 && payloads(0x17)[0] == std::vector<uint8_t>{0xa5});
+    assert(payloads(0x12).empty() && payloads(0x02).size() == 1);
+    for (const auto& command : trace) {
+      if (command.code == 0x10 || command.code == 0x13) {
+        assert(command.spiHz == 10'000'000 && command.bytes.size() == 15'000);
+      }
+    }
+  };
+  show(RefreshMode::Fast);
+  assert(payloads(0x20)[0][0] == 11);
+  const auto initialResets = resets;
+  // Exactly 5,000 new black pixels, plus an isolated asymmetric bit.
+  std::fill_n(page.begin(), 625, 0);
+  page.back() = 0xfe;
+  show(RefreshMode::Fast);
+  checkRapid(false);
+  assert(resets == initialResets);
+  assert(payloads(0x10)[0] == std::vector<uint8_t>(15'000, 0xff));
+  const auto blackNew = payloads(0x13)[0];
+  assert(blackNew.front() == 0x7f);
+  assert(std::all_of(blackNew.end() - 625, blackNew.end(), [](int v) { return v == 0; }));
+  delay(301);
+  std::fill_n(page.begin(), 625, 0xff);
+  page.back() = 0xfc;  // Adjacent unchanged black, new black on same wire byte.
+  show(RefreshMode::Fast);
+  checkRapid(true);
+  assert(resets == initialResets);
+  const auto old = payloads(0x10)[0], next = payloads(0x13)[0];
+  assert(old.front() == 0xff && next.front() == 0xbf);
+  assert(std::all_of(old.end() - 625, old.end(), [](int v) { return v == 0; }));
+  assert(std::all_of(next.end() - 625, next.end(), [](int v) { return v == 0xff; }));
+  show(RefreshMode::Fast);
+  assert(trace.empty() && resets == initialResets);
+  // The periodic clean page keeps its original SPI clock, waveform and reset.
+  show(RefreshMode::Half);
+  assert(payloads(0x20)[0][0] == 11 && resets > initialResets);
+  for (const auto& command : trace) assert(command.spiHz == 4'000'000);
+''')
+
+    def test_rapid_cold_seed_and_recovery_after_busy_failure(self):
+        self.run_panel_program(r'''
+  std::array<uint8_t, 15'000> page;
+  page.fill(0xff);
+  // A retained optical baseline says nothing about the controller registers.
+  seedXuesu300PanelBaseline(page.data());
+  const auto show = [&] {
+    trace.clear();
+    driver.display(bus, page.data(), nullptr, RefreshMode::Fast, false);
+    assert(bus.spiHz() == 4'000'000);
+  };
+  auto before = resets;
+  page[0] ^= 1;
+  show();
+  assert(driver.displayCommitted() && resets > before && payloads(0x20)[0][0] != 11);
+  // A wake that retains the image still needs to initialize the controller.
+  driver.deepSleep(bus);
+  before = resets;
+  page[1] ^= 2;
+  show();
+  assert(driver.displayCommitted() && resets > before);
+  for (int failure = 0; failure < 2; ++failure) {
+    page[1] ^= 4;
+    if (failure == 0) skipBusyAt = activations + 1;
+    else holdBusyAt = activations + 1;
+    show();
+    assert(!driver.displayCommitted() && driver.opticalState() == OpticalState::Unknown);
+    // Even when asked for precisely the failed frame again, recover with full.
+    show();
+    assert(driver.displayCommitted() && payloads(0x20)[0][0] == 11);
+    show();
+    assert(trace.empty());
+  }
+''')
+
+    def test_precharged_turn_waits_for_power_on_then_drives_exactly_once(self):
+        self.run_panel_program(r'''
+  std::array<uint8_t, 15'000> page;
+  page.fill(0xff);
+  assert(!beginXuesu300PagePrecharge() && trace.empty());
+  driver.display(bus, page.data(), nullptr, RefreshMode::Full, false);
+  assert(driver.displayCommitted());
+  const unsigned initialResets = resets;
+  powerOnLag = 3;
+  powerOnMs = 40;
+  for (const bool extended : {false, true}) {
+    trace.clear();
+    assert(beginXuesu300PagePrecharge());
+    assert(trace.back().code == 0x04 && trace.back().spiHz == 4'000'000);
+    assert(bus.spiHz() == 4'000'000 && digitalRead(0) == LOW);
+    assert(payloads(0x10).empty() && payloads(0x13).empty() && payloads(0x12).empty());
+    const size_t count = trace.size();
+    assert(!beginXuesu300PagePrecharge() && trace.size() == count);
+    // An ordinary reader turn can finish rendering before PON releases BUSY,
+    // or it can consume the full lead time before handing off the frame.
+    delay(extended ? 50 : 5);
+    std::fill_n(page.begin(), 625, extended ? 0xff : 0);
+    trace.clear();
+    driver.display(bus, page.data(), nullptr, RefreshMode::Fast, false);
+    assert(driver.displayCommitted() && driver.opticalState() == OpticalState::Bw);
+    assert(bus.spiHz() == 4'000'000 && digitalRead(0) == HIGH && resets == initialResets);
+    std::vector<uint8_t> planeAndPower;
+    for (const auto& command : trace) {
+      assert(!command.busy);
+      if (command.code == 0x10 || command.code == 0x13) {
+        assert(command.spiHz == 10'000'000 && command.bytes.size() == 15'000);
+      }
+      if (command.code == 0x10 || command.code == 0x13 || command.code == 0x04 || command.code == 0x12 ||
+          command.code == 0x17 || command.code == 0x02) planeAndPower.push_back(command.code);
+    }
+    assert((planeAndPower == std::vector<uint8_t>{0x10, 0x13, 0x12, 0x02}));
+    const auto newInk = scans(3), oldInk = scans(4);
+    const size_t periods = extended ? 16 : 8;
+    assert(newInk.size() == periods && std::count(newInk.begin(), newInk.end(), 1) == (extended ? 12 : 8));
+    assert(oldInk.size() == periods && std::count(oldInk.begin(), oldInk.end(), 2) == 8);
+    if (extended) assert(scans(2) == std::vector<uint8_t>(16, 2));
+    const auto old = payloads(0x10)[0], next = payloads(0x13)[0];
+    assert(old.back() == (extended ? 0 : 0xff) && next.back() == (extended ? 0xff : 0));
+    trace.clear();
+    cancelXuesu300PagePrecharge();
+    assert(trace.empty());
+    delay(301);
+  }
+''')
+
+    def test_unused_precharges_power_down_and_preserve_or_recover_baseline(self):
+        self.run_panel_program(r'''
+  std::array<uint8_t, 15'000> page;
+  page.fill(0xff);
+  const auto show = [&](RefreshMode mode) { driver.display(bus, page.data(), nullptr, mode, false); };
+  const auto warm = [&] {
+    setXuesu300RefreshProfile(XuesuRefreshProfile::Rapid);
+    show(RefreshMode::Full);
+    assert(driver.displayCommitted());
+    trace.clear();
+    assert(beginXuesu300PagePrecharge());
+    trace.clear();
+  };
+  const auto checkAborted = [&] {
+    assert(payloads(0x02).size() == 1 && payloads(0x12).empty() && payloads(0x17).empty());
+    assert(bus.spiHz() == 4'000'000 && digitalRead(0) == HIGH);
+    for (const auto& command : trace) assert(!command.busy);
+    trace.clear();
+    cancelXuesu300PagePrecharge();
+    assert(trace.empty());
+  };
+  warm();
+  cancelXuesu300PagePrecharge();
+  checkAborted();
+  warm();
+  show(RefreshMode::Fast); // Identical pixels.
+  assert(driver.displayCommitted());
+  checkAborted();
+  warm();
+  driver.deepSleep(bus);
+  checkAborted();
+  assert(!beginXuesu300PagePrecharge());
+  warm();
+  show(RefreshMode::Half);
+  assert(driver.displayCommitted() && trace.front().code == 0x02 && payloads(0x20)[0][0] == 11);
+  assert(payloads(0x12).empty() && payloads(0x17).size() == 1);
+  for (const auto& command : trace) assert(command.spiHz == 4'000'000 && !command.busy);
+  warm();
+  setXuesu300RefreshProfile(XuesuRefreshProfile::Stock);
+  checkAborted();
+  assert(!beginXuesu300PagePrecharge());
+  warm();
+  driver.beginGrayscale(bus, page.data(), GrayscaleMode::Absolute, RefreshMode::Half, false);
+  checkAborted();
+  driver.copyGrayscaleLsb(bus, page.data());
+  driver.copyGrayscaleMsb(bus, page.data());
+  driver.displayGray(bus, page.data(), false, nullptr, true);
+  assert(driver.displayCommitted() && driver.opticalState() == OpticalState::Gray);
+  driver.cleanupGrayscaleBuffers(bus, page.data());
+  trace.clear();
+  assert(!beginXuesu300PagePrecharge() && trace.empty());
+  warm();
+  page[0] ^= 1;
+  skipBusyAt = activations + 1;
+  show(RefreshMode::Fast);
+  assert(!driver.displayCommitted() && driver.opticalState() == OpticalState::Unknown);
+  assert(payloads(0x12).size() == 1 && payloads(0x02).size() == 1 && bus.spiHz() == 4'000'000);
+  for (const auto& command : trace) assert(!command.busy);
+  trace.clear();
+  show(RefreshMode::Fast);
+  assert(driver.displayCommitted() && payloads(0x20)[0][0] == 11);
+  trace.clear();
+  powerOnMs = 0;
+  assert(!beginXuesu300PagePrecharge() && payloads(0x04).size() == 1 && payloads(0x12).empty());
+  assert(payloads(0x02).size() == 1 && bus.spiHz() == 4'000'000);
+  trace.clear();
+  cancelXuesu300PagePrecharge();
+  assert(trace.empty());
+
+  powerOnMs = 2'000;
+  warm();
+  resetClearsBusy = false;
+  page[1] ^= 2;
+  auto resetsBefore = resets;
+  show(RefreshMode::Fast); // PON asserted but never released before the deadline.
+  assert(resets > resetsBefore && !driver.displayCommitted() && driver.opticalState() == OpticalState::Unknown);
+  assert(payloads(0x10).empty() && payloads(0x13).empty() && payloads(0x12).empty() && payloads(0x02).empty());
+  assert(bus.spiHz() == 4'000'000 && digitalRead(0) == LOW);
+  resetClearsBusy = true;
+  delay(2'000);
+  powerOnMs = 2;
+  warm();
+  page[1] ^= 4;
+  powerOffMs = 2'000;
+  resetsBefore = resets;
+  show(RefreshMode::Fast); // A completed DRF still needs a confirmed power-down.
+  assert(resets > resetsBefore && !driver.displayCommitted() && driver.opticalState() == OpticalState::Unknown);
+  assert(payloads(0x12).size() == 1 && payloads(0x02).size() == 2 && bus.spiHz() == 4'000'000);
+  for (const auto& command : trace) assert(!command.busy);
+  powerOffMs = 2;
+  trace.clear();
+  show(RefreshMode::Fast);
+  assert(driver.displayCommitted() && payloads(0x20)[0][0] == 11);
+''')
+
+    def test_adaptive_fast_oom_fallback_and_gray_exit(self):
+        self.run_panel_program(r'''
+  std::array<uint8_t, 15'000> page;
+  page.fill(0xff);
+  heapSize = 0;
+  seedXuesu300PanelBaseline(page.data());
+  page[0] = 0x80;
+  driver.display(bus, page.data(), nullptr, RefreshMode::Fast, false);
+  assert(driver.displayCommitted() && driver.opticalState() == OpticalState::Bw);
+  assert(payloads(0x20).size() == 1 && payloads(0x20)[0][0] == 22);
+  assert(payloads(0x10)[0].back() == 0xff && payloads(0x13)[0].back() == 0x01);
+  trace.clear();
+  driver.display(bus, page.data(), nullptr, RefreshMode::Fast, false);
+  assert(trace.empty());
+
+  heapSize = 8 * 1024 * 1024;
+  trace.clear();
+  driver.beginGrayscale(bus, page.data(), GrayscaleMode::Absolute, RefreshMode::Half, false);
+  driver.copyGrayscaleLsb(bus, page.data());
+  driver.copyGrayscaleMsb(bus, page.data());
+  driver.displayGray(bus, page.data(), false, nullptr, true);
+  assert(driver.displayCommitted() && driver.opticalState() == OpticalState::Gray);
+  assert(payloads(0x20)[0][0] == 11 && payloads(0x20)[1][0] == 33);
+  driver.cleanupGrayscaleBuffers(bus, page.data());
+  trace.clear();
+  driver.display(bus, page.data(), nullptr, RefreshMode::Fast, false);
+  assert(driver.displayCommitted() && payloads(0x20).size() == 1 && payloads(0x20)[0][0] == 11);
+''')
 
     def test_xmpic_preview_preserves_factory_bits_and_rejects_bad_sizes(self):
         with TemporaryDirectory(prefix='xuesu-xmpic-') as directory:

@@ -86,6 +86,8 @@ class ActivityManager {
   std::atomic<bool> requestedUpdate{false};
   std::atomic<bool> sleepRequested{false};
   std::atomic<uint32_t> idleRenderGeneration{0};
+  std::atomic<bool> idleRenderActive{false};
+  void interruptIdleRenderForRemote();
 
   // Counts screen changes, so the Bluetooth page turner can tell one visit of a book from the next.
   // Written by the main loop under RenderLock; the render task captures it under that lock.
@@ -193,6 +195,10 @@ class ActivityManager {
   bool remoteClick(RemoteButton button);
   // Home is in front and has painted a frame of its own (not one left from the screen before).
   bool isForegroundHomeShown() const;
+#if FREEINK_DEVICE_XUESU_300 && CROSSMUX_XUESU_PULSE_LAB
+  // Both goHome routes, after their own first paint; scoped to the experimental boot handoff.
+  bool isXuesuPulseLabHomeShown() const;
+#endif
 #if FREEINK_DEVICE_XUESU_300
   bool showsMainTabStatusBar() const;
 #endif

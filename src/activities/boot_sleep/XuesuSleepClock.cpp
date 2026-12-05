@@ -231,6 +231,8 @@ void refreshAfterTimerWake(GfxRenderer& renderer) {
       return;
     }
     display.begin(true);
+    // Timer wakes render from retained state before the normal reader loads its display settings.
+    display.setXuesuRefreshProfile(XuesuRefreshProfile::Stock);
     renderer.begin();
     drawFrame(renderer, previous, retained.inverse);
     display.seedXuesuSleepClockBaseline();

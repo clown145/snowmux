@@ -55,6 +55,11 @@
 #include "WifiCredentialStore.h"
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
+#if FREEINK_DEVICE_XUESU_300 && CROSSMUX_XUESU_PULSE_LAB
+#include <XuesuPulseLabSerial.h>
+
+#include "activities/util/XuesuPulseLabActivity.h"
+#endif
 #if FREEINK_DEVICE_XUESU_300
 #include "activities/boot_sleep/XuesuSleepClock.h"
 #endif
@@ -99,6 +104,10 @@ FontCacheManager fontCacheManager(renderer.getFontMap(), renderer.getSdCardFonts
 static unsigned long allowSleepAt = 0;
 constexpr unsigned long READING_STATS_CHECKPOINT_IDLE_MS = 15UL * 1000UL;
 static unsigned long lastX4ProPowerClickAt = 0;
+#if FREEINK_DEVICE_XUESU_300 && CROSSMUX_XUESU_PULSE_LAB
+// Armed only by ordinary Home routing. Recovery/onboarding/service routes never enter the player.
+static bool xuesuPulseLocalBootPending = false;
+#endif
 
 namespace {
 constexpr unsigned long X4PRO_POWER_DOUBLE_CLICK_MS = 500;
@@ -734,6 +743,56 @@ void enterDeepSleep(bool fromTimeout = false) {
   powerManager.startDeepSleep(gpio, wakeOnHeldButton);
 }
 
+#if FREEINK_DEVICE_XUESU_300 && CROSSMUX_XUESU_PULSE_LAB
+static bool runXuesuPulseLabLoop(unsigned long& lastActivityTime) {
+  static bool ownedLastPass = false;
+  if (!XuesuPulseLabActivity::ownsConsole()) {
+    if (ownedLastPass) lastActivityTime = millis();
+    ownedLastPass = false;
+    return false;
+  }
+  const bool entered = !ownedLastPass;
+  ownedLastPass = true;
+  const bool inputActivity = mappedInputManager.wasAnyPressed() || mappedInputManager.wasAnyReleased();
+  const bool serialActivity = logSerial.available() > 0;
+  const bool busyBefore = activityManager.preventAutoSleep();
+  // Reuse the normal idle threshold and concurrent CPU hold. The HAL retains
+  // its clock mutex, Wi-Fi checks and active NormalSpeed locks.
+  const bool idleBefore = !entered && !inputActivity && !serialActivity && !busyBefore &&
+                          static_cast<uint32_t>(millis() - lastActivityTime) >= HalPowerManager::IDLE_POWER_SAVING_MS &&
+                          !pageturner::holdsCpu.load();
+  powerManager.setPowerSaving(idleBefore);
+  activityManager.loop();
+  const bool serialConsumed = XuesuPulseLabActivity::takeSerialActivity();
+  if (!XuesuPulseLabActivity::ownsConsole()) {
+    lastActivityTime = millis();  // The parent resumes with the same fresh framework idle clock.
+    ownedLastPass = false;        // Back/EXIT must not leave an idle epoch for the next visit.
+    return true;
+  }
+  const uint32_t now = millis();
+  const bool busy = activityManager.preventAutoSleep();
+  const bool serialPending = logSerial.available() > 0;
+  if (entered || inputActivity || serialActivity || serialConsumed || serialPending || busyBefore || busy) {
+    lastActivityTime = now;
+  }
+  if (idleBefore && (busy || serialConsumed || serialPending)) powerManager.setPowerSaving(false);
+  if (!busy && !serialActivity && !serialConsumed && !serialPending && activityManager.takeSleepRequest()) {
+    enterDeepSleep();  // Retain the standard save, button-release and wake-arming path.
+    return true;
+  }
+  const uint32_t timeoutMs = SETTINGS.getSleepTimeoutMs();
+  if (!busy && timeoutMs > 0 && static_cast<uint32_t>(now - lastActivityTime) >= timeoutMs) {
+    lastActivityTime = now;  // A held wake key can defer sleep; do not retry in a tight loop.
+    enterDeepSleep(true);
+    return true;
+  }
+  // Binary receive/drain and video keep 1 ms cadence. A truly idle ready/stopped
+  // page yields longer without delaying any already-observed host input.
+  delay(busy || serialActivity || serialConsumed || serialPending ? 1 : 10);
+  return true;
+}
+#endif
+
 static void setupBasicUiFonts() {
 #if FREEINK_DEVICE_XUESU_300
   // A timer boot interrupted by the confirm key continues into normal setup.
@@ -965,6 +1024,9 @@ void setup() {
   // enumeration proceed asynchronously so users do not pay this startup cost.
   delay(250);
 #endif
+#if FREEINK_DEVICE_XUESU_300 && CROSSMUX_XUESU_PULSE_LAB
+  xuesuPulseLab::prepareSerialRx();
+#endif
   Serial.begin(115200);
 #if LOG_SERIAL_HAS_TX_TIMEOUT
   logSerial.setTxTimeoutMs(1);  // This is a load-bearing 1. Do not modify.
@@ -1103,6 +1165,7 @@ void setup() {
 
   const bool settingsLoaded = SETTINGS.loadFromFile();
 #if FREEINK_DEVICE_XUESU_300
+  display.setXuesuRefreshProfile(SETTINGS.xuesuRefreshProfile());
   powerManager.setFullBatteryReference(SETTINGS.xuesuBatteryFullMv);
 #endif
 #if FREEINK_DEVICE_READPICO
@@ -1270,9 +1333,22 @@ void setup() {
       activityManager.replaceActivityWith<LanguageSelectActivity>(onboardingMode);
     } else {
       activityManager.goHome();
+#if FREEINK_DEVICE_XUESU_300 && CROSSMUX_XUESU_PULSE_LAB
+      xuesuPulseLocalBootPending = fontsReady;
+#endif
     }
   } else if (requiresOnboarding) {
     activityManager.replaceActivityWith<LanguageSelectActivity>(onboardingMode);
+#if FREEINK_DEVICE_XUESU_300 && CROSSMUX_XUESU_PULSE_LAB
+  } else if (fontsReady && (resume != BootResume::Silent || snapshotTarget == SilentRebootTarget::Home ||
+                            snapshotTarget == SilentRebootTarget::Reader ||
+                            snapshotTarget == SilentRebootTarget::ReaderSuppressFontPrompt)) {
+    // The experimental image boots to its player regardless of reader/standby
+    // preferences, without changing those settings. Explicit service resumes,
+    // onboarding, crash recovery and the SD error route keep their normal owners.
+    activityManager.goHome();
+    xuesuPulseLocalBootPending = true;
+#endif
   } else if (resume == BootResume::Silent && snapshotTarget == SilentRebootTarget::ReaderPreloadChineseFont) {
 #ifdef ENABLE_CHINESE_VERSION
     continueChineseFontInstall(snapshotFontPointSize);
@@ -1353,6 +1429,7 @@ void loop() {
   }
 #endif
   static unsigned long maxLoopDuration = 0;
+  static unsigned long lastActivityTime = millis();
   const unsigned long loopStartTime = millis();
   static unsigned long lastMemPrint = 0;
 
@@ -1373,7 +1450,16 @@ void loop() {
 
   gpio.setSharedConfirmPowerShortPressEmitsPower(SETTINGS.shortPwrBtn == CrossPointSettings::SHORT_PWRBTN::SLEEP);
   mappedInputManager.update();
-#if FREEINK_DEVICE_READPICO
+#if FREEINK_DEVICE_XUESU_300 && CROSSMUX_XUESU_PULSE_LAB
+  if (xuesuPulseLocalBootPending && activityManager.isXuesuPulseLabHomeShown()) {
+    // Wait for the queued Home replacement and first paint: pushing during setup
+    // would discard a pending activity and leave the wrong parent behind Back.
+    xuesuPulseLocalBootPending = false;
+    XuesuPulseLabActivity::launch(renderer, mappedInputManager, true);
+  }
+  if (runXuesuPulseLabLoop(lastActivityTime)) return;
+#endif
+#if FREEINK_DEVICE_READPICO || FREEINK_DEVICE_XUESU_300
   // Cancel before any handler can wait for the framebuffer lock. These are
   // snapshot queries: they do not consume the gesture from its normal owner.
 #if CROSSPOINT_EMULATED
@@ -1486,8 +1572,24 @@ void loop() {
 
   // Handle incoming serial commands,
   // nb: we use logSerial from logging to avoid deprecation warnings
-  if (logSerial.available() > 0) {
+  if (logSerial.available() > 0
+#if FREEINK_DEVICE_XUESU_300 && CROSSMUX_XUESU_PULSE_LAB
+      && !XuesuPulseLabActivity::ownsConsole()
+#endif
+  ) {
     String line = logSerial.readStringUntil('\n');
+#if FREEINK_DEVICE_XUESU_300 && CROSSMUX_XUESU_PULSE_LAB
+    line.trim();
+    if (line == "PULSE_LAB") {
+      if (xuesuPulseLab::serialRxReady()) {
+        xuesuPulseLocalBootPending = false;  // An explicit console launch owns this boot's entry.
+        XuesuPulseLabActivity::launch(renderer, mappedInputManager);
+      } else {
+        LOG_ERR("XPL", "OOM: USB receive queue (16384 internal bytes)");
+        logSerial.println("XPL1 ERROR serial_rx_buffer");
+      }
+    }
+#endif
     if (line.startsWith("CMD:")) {
       String cmd = line.substring(4);
       cmd.trim();
@@ -1501,8 +1603,11 @@ void loop() {
     }
   }
 
+#if FREEINK_DEVICE_XUESU_300 && CROSSMUX_XUESU_PULSE_LAB
+  if (runXuesuPulseLabLoop(lastActivityTime)) return;
+#endif
+
   // Check for any real user activity (button, touch, or tilt).
-  static unsigned long lastActivityTime = millis();
   if (mappedInputManager.wasAnyPressed() || mappedInputManager.wasAnyReleased() || gpio.wasTouchActivity() ||
       halTiltSensor.hadActivity() || remoteActed) {
     lastActivityTime = millis();         // Reset inactivity timer

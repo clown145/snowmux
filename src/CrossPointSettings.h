@@ -8,6 +8,10 @@
 
 #include <cstdint>
 
+#if FREEINK_DEVICE_XUESU_300
+#include "boards/XuesuRefreshProfile.h"
+#endif
+
 #include "AppVisibility.h"
 #include "BleKeyMapping.h"
 #include "InxItemLayout.h"
@@ -668,6 +672,8 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint16_t keyboardLayouts = 0;
 #if FREEINK_DEVICE_XUESU_300
   uint16_t xuesuBatteryFullMv = 0;
+  uint8_t xuesuAdaptiveFastRefresh = static_cast<uint8_t>(XuesuRefreshProfile::Rapid);
+  XuesuRefreshProfile xuesuRefreshProfile() const { return static_cast<XuesuRefreshProfile>(xuesuAdaptiveFastRefresh); }
   bool xuesuReaderStatusBarHidden = false;
   bool xuesuXtcStatusBarRestoreTop = false;
 #endif

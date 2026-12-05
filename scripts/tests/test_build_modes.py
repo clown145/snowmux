@@ -29,7 +29,7 @@ class BuildModesTest(unittest.TestCase):
             'simulator', 'simulator_x3', 'simulator_sticky', 'simulator_eego_a4',
             'simulator_murphy_m4', 'simulator_readpico',
         }
-        xuesu = {'xuesu_300', 'xuesu_300_probe', 'xuesu_300_txt_test'}
+        xuesu = {'xuesu_300', 'xuesu_300_probe', 'xuesu_300_txt_test', 'xuesu_300_pulse_lab'}
         released = {environment for target in TARGETS.values() for environment in target['environments'].values()}
         self.assertEqual(len(released), 18)
         self.assertEqual(

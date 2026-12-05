@@ -3,9 +3,28 @@
 #include <BoardConfig.h>
 #include <DisplayRefreshContext.h>
 #include <EInkDisplay.h>
+#if FREEINK_DEVICE_XUESU_300
+#include "boards/XuesuRefreshProfile.h"
+#endif
+#if FREEINK_DEVICE_XUESU_300 && CROSSMUX_XUESU_PULSE_LAB
+#include "XuesuPulseLab.h"
+#endif
 
 class HalDisplay {
  public:
+#if FREEINK_DEVICE_XUESU_300 && CROSSMUX_XUESU_PULSE_LAB
+  bool pulseLabBegin();
+  bool pulseLabConfigure(const xuesuPulseLab::Config& config);
+  bool pulseLabChartStep(uint8_t step);
+  bool pulseLabFrontloadPlanes(uint8_t*& oldWire, uint8_t*& newWire);
+  bool pulseLabFrontloadStep(const uint8_t* oldWire, const uint8_t* newWire, size_t bytes, bool boosted);
+  bool pulseLabSubmit(const uint8_t* frame, size_t bytes, uint32_t* generation = nullptr);
+  bool pulseLabPreviewTarget(const uint8_t* frame, size_t bytes);
+  void pulseLabPoll();
+  void pulseLabStop();
+  xuesuPulseLab::Status pulseLabStatus() const;
+  bool pulseLabStockRefresh(const uint8_t* frame, size_t bytes, bool full);
+#endif
   using Controller = BoardConfig::DisplayController;
   Controller getController() const;
 
@@ -87,6 +106,21 @@ class HalDisplay {
   // grayscale pass. X3 needs its controller-specific grayscale base waveform.
   bool supportsAsyncGrayscaleBase() const;
   void refreshDisplay(RefreshMode mode = RefreshMode::FAST_REFRESH, bool turnOffScreen = false);
+#if FREEINK_DEVICE_XUESU_300
+  void setXuesuRefreshProfile(XuesuRefreshProfile profile);
+  // The renderer holds its RenderLock for the complete scope. A BW commit
+  // consumes the precharge; every other exit powers the panel down.
+  class XuesuPagePrecharge {
+   public:
+    explicit XuesuPagePrecharge(bool enabled);
+    ~XuesuPagePrecharge();
+    XuesuPagePrecharge(const XuesuPagePrecharge&) = delete;
+    XuesuPagePrecharge& operator=(const XuesuPagePrecharge&) = delete;
+
+   private:
+    bool active_;
+  };
+#endif
 
   // Output polarity. The framebuffer remains in normal polarity; inversion is
   // applied by the display driver while sending it to the panel.

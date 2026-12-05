@@ -31,6 +31,9 @@
 
 #include "HalGPIO.h"
 #include "Waveshare397Power.h"
+#if FREEINK_DEVICE_XUESU_300 && CROSSMUX_XUESU_PULSE_LAB
+#include "XuesuPulseLabSerial.h"
+#endif
 
 #if FREEINK_DEVICE_PAPERMONO
 #include <M5Pm1.h>
@@ -297,6 +300,10 @@ void HalPowerManager::continueXuesuClockSleep(HalGPIO& gpio, const uint64_t dela
 #endif
       if (!gpio.endXuesuClockWakeWatch()) freeink::PowerManager::deepSleep();
 #ifdef ENABLE_SERIAL_LOG
+#if CROSSMUX_XUESU_PULSE_LAB
+      // end() discarded the queue; restore it before the USB ISR is installed.
+      xuesuPulseLab::prepareSerialRx();
+#endif
       Serial.begin(115200);
 #endif
       esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);

@@ -11,6 +11,7 @@ class XuesuSleepClockTest(unittest.TestCase):
         controller = source[source.index('namespace xuesu_sleep_clock {'):source.rindex('#endif')]
         run_cpp(r'''
 #include <cassert>
+#include "boards/XuesuRefreshProfile.h"
 #include <cstdlib>
 #include <optional>
 #include <type_traits>
@@ -73,6 +74,7 @@ struct HalDisplay {
   bool committed = true;
   int begins = 0, seeds = 0, naps = 0;
   void setInverted(bool value) { assert(!value); }
+  void setXuesuRefreshProfile(XuesuRefreshProfile profile) { assert(profile == XuesuRefreshProfile::Stock); }
   void begin(bool seamless) { assert(seamless); ++begins; }
   void seedXuesuSleepClockBaseline() { ++seeds; }
   void deepSleep() { ++naps; }
@@ -337,4 +339,4 @@ int main() {
   refreshAfterTimerWake(renderer);
   assert(UITheme::paints.empty() && powerManager.laterDelay == 0);
 }
-''', include_dirs=(ROOT / 'src', ROOT / 'lib/hal'))
+''', include_dirs=(ROOT / 'src', ROOT / 'lib/hal', ROOT / 'include'))

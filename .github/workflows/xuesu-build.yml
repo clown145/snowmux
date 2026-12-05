@@ -81,9 +81,10 @@ jobs:
         env:
           PYTHONPATH: scripts/tests
         run: |
+          python -m pip install --only-binary=:all: numpy opencv-python-headless
           python -m unittest discover -v -s scripts/tests -p 'test_xuesu_*.py'
           python -m unittest -v test_xtc_reader test_airpage_display_retry test_web_source_parity \
-            test_builtin_font_shrink test_pioarduino_cache test_reading_ui_regressions test_ui_surface_sync \
+            test_builtin_font_shrink test_pioarduino_cache test_reading_ui_regressions test_reader_page_cache test_ui_surface_sync \
             test_firmware_update_refresh test_wolfssl_patch
       - name: Package the OTA1 app and update manifest
         env:

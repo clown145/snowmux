@@ -349,8 +349,7 @@ void EpubReaderActivity::onExit() {
 
   READING_STATS.endSession();
   ACHIEVEMENTS.recordSessionEnded(READING_STATS.getLastSessionSnapshot());
-#if FREEINK_DEVICE_READPICO
-  // Four frames of PSRAM; the reader is the only owner and gives them back here.
+#if FREEINK_DEVICE_READPICO || FREEINK_DEVICE_XUESU_300
   freePageCache();
 #endif
   showPendingAchievementPopups(renderer);
@@ -928,7 +927,7 @@ void EpubReaderActivity::openFootnoteSelect(const bool reopenMenuOnCancel) {
 void EpubReaderActivity::invalidateClippingRender() {
   activityManager.cancelIdleRender();
   RenderLock lock;
-#if FREEINK_DEVICE_READPICO
+#if FREEINK_DEVICE_READPICO || FREEINK_DEVICE_XUESU_300
   ++renderEpoch_;
   freePageCache();
 #endif
@@ -1020,7 +1019,12 @@ void EpubReaderActivity::loop() {
   auto* fcm = renderer.getFontCacheManager();
   {
     RenderLock lock(RenderLock::Mode::Try);
-    if (lock.ownsLock() && section && !section->isBuilding() && renderer.hasFrameBuffer() &&
+    // A turn updates currentPage before the render task paints it. Only prewarm from a page already on screen.
+    if (lock.ownsLock() && section && renderedSpineIndex_ == currentSpineIndex &&
+#if FREEINK_DEVICE_XUESU_300
+        !pageCacheEligible() &&
+#endif
+        committedPageNumber_ == section->currentPage && !section->isBuilding() && renderer.hasFrameBuffer() &&
         lastRenderCompleteMs != 0 && millis() - lastRenderCompleteMs > IDLE_PREWARM_DEBOUNCE_MS &&
         ESP.getFreeHeap() > RENDER_MIN_FREE_HEAP && ESP.getMaxAllocHeap() > BACKGROUND_BUILD_MIN_MAX_ALLOC && fcm &&
         fcm->canIdlePrewarm(SETTINGS.getReaderFontId()) &&
@@ -2267,7 +2271,7 @@ void EpubReaderActivity::renderBook() {
       return;
     }
 
-#if FREEINK_DEVICE_READPICO
+#if FREEINK_DEVICE_READPICO || FREEINK_DEVICE_XUESU_300
     ++sectionGeneration_;
 #endif
     const bool cacheLoaded = section->loadSectionFile(renderSpec);
@@ -2513,6 +2517,14 @@ void EpubReaderActivity::renderBook() {
   updateBookmarkFlag();
 
   {
+#if FREEINK_DEVICE_XUESU_300
+    // A ready body proves this is a text-only page. Overlap PON with the
+    // metadata read; link targets, footnotes and reading progress stay live.
+    const auto predictionKey = pageCacheKey(section->currentPage, orientedMarginTop, orientedMarginRight,
+                                            orientedMarginBottom, orientedMarginLeft);
+    HalDisplay::XuesuPagePrecharge predictedPower(!forcedRefreshPending && pagesUntilFullRefresh > 1 &&
+                                                  findPageCacheSlot(predictionKey) >= 0);
+#endif
     auto p = section->loadPage(section->currentPage);
     if (!p) {
       LOG_ERR("ERS", "Failed to load page from SD - clearing section cache");
@@ -2727,7 +2739,7 @@ void EpubReaderActivity::rememberCurrentContentOffset() {
   }
 }
 
-#if FREEINK_DEVICE_READPICO
+#if FREEINK_DEVICE_READPICO || FREEINK_DEVICE_XUESU_300
 bool EpubReaderActivity::pageCacheEligible() const {
   // No !section->isBuilding() here, deliberately. The page cache renders ONE page --
   // the current one or the next -- and Section::loadPage() is written to serve exactly
@@ -2739,10 +2751,25 @@ bool EpubReaderActivity::pageCacheEligible() const {
   // build stalls (the log stops at "Page 8 processed" and never reports completion),
   // isBuilding() stays true for the rest of the session, and the cache then never
   // engages at all -- every turn is a full render instead of the cached one.
-  return !pageCacheFailed_ && section && renderer.hasFrameBuffer() && !activityManager.isSwitchPending() &&
-         overlay == Overlay::None && fontPromptState == FontPromptState::Idle && !renderer.isInverted() &&
-         SETTINGS.textAntiAliasing && !SETTINGS.readingBackgroundEnabled && !renderer.supportsStripGrayscale() &&
-         renderer.supportsTextOnlyCombinedBase();
+  if (pageCacheFailed_ || !section || !renderer.hasFrameBuffer() || activityManager.isSwitchPending() ||
+      overlay != Overlay::None || fontPromptState != FontPromptState::Idle || renderer.isInverted() ||
+      SETTINGS.readingBackgroundEnabled) return false;
+#if FREEINK_DEVICE_XUESU_300
+  // Legacy clipping positions use the final page count to match highlights.
+  return SETTINGS.xuesuRefreshProfile() == XuesuRefreshProfile::Rapid && !SETTINGS.grayReadingText &&
+         (!section->isBuilding() || !CLIPPINGS.hasClippings());
+#else
+  return SETTINGS.textAntiAliasing && !renderer.supportsStripGrayscale() && renderer.supportsTextOnlyCombinedBase();
+#endif
+}
+
+int EpubReaderActivity::findPageCacheSlot(const ReaderPageCacheKey& key) const {
+  if (pageCacheEligible()) {
+    for (int slot = 0; slot < kPageCacheSlots; ++slot) {
+      if (pageCache_[slot].ready(key)) return slot;
+    }
+  }
+  return -1;
 }
 
 ReaderPageCacheKey EpubReaderActivity::pageCacheKey(const int page, const int top, const int right, const int bottom,
@@ -2767,16 +2794,27 @@ ReaderPageCacheKey EpubReaderActivity::pageCacheKey(const int page, const int to
       .guideOffset = SETTINGS.readingGuideLineOffset};
 }
 
-uint32_t EpubReaderActivity::idleRenderDelayMs() const { return pageCacheFailed_ ? 0 : 400; }
+uint32_t EpubReaderActivity::idleRenderDelayMs() const {
+#if FREEINK_DEVICE_XUESU_300
+  return pageCacheFailed_ || SETTINGS.xuesuRefreshProfile() != XuesuRefreshProfile::Rapid ||
+                 SETTINGS.grayReadingText || SETTINGS.readingBackgroundEnabled
+             ? 0
+             : 60;
+#else
+  return pageCacheFailed_ ? 0 : 400;
+#endif
+}
 
 void EpubReaderActivity::freePageCache() {
   for (int slot = 0; slot < kPageCacheSlots; ++slot) {
     pageCacheBase_[slot].reset();
+#if !FREEINK_DEVICE_XUESU_300
     pageCacheLsb_[slot].reset();
     pageCacheMsb_[slot].reset();
-    pageCacheStash_[slot].reset();
+#endif
     pageCache_[slot].state = ReaderPageCache::State::Empty;
   }
+  for (auto& stash : pageCacheStash_) stash.reset();
 }
 
 void EpubReaderActivity::renderIdle(const uint32_t generation) {
@@ -2784,12 +2822,13 @@ void EpubReaderActivity::renderIdle(const uint32_t generation) {
   // Every exit below names the condition it took. Without that, "the cache never hits"
   // is indistinguishable from "the build was cancelled", "the layout moved since the
   // last render" and "the next page has images" -- and each of those needs a different
-  // fix. The lines are cheap: this hook runs at most once between two renders.
+  // fix.
   if (cancelled()) {
     LOG_DBG("ERS", "Page cache: skip, cancelled before start");
     return;
   }
   if (!pageCacheEligible()) {
+#if !FREEINK_DEVICE_XUESU_300
     // Name every input to pageCacheEligible(), because "not eligible" is ten conditions
     // at once and only one of them is the one that fires. The display-capability pair at
     // the end is the reason this needs saying out loud: on readpico the panel is driven
@@ -2806,6 +2845,7 @@ void EpubReaderActivity::renderIdle(const uint32_t generation) {
             static_cast<int>(SETTINGS.textAntiAliasing), static_cast<int>(SETTINGS.readingBackgroundEnabled),
             static_cast<int>(renderer.supportsStripGrayscale()),
             static_cast<int>(renderer.supportsTextOnlyCombinedBase()));
+#endif
     return;
   }
   const auto& layout = renderedPageKey_;
@@ -2816,10 +2856,7 @@ void EpubReaderActivity::renderIdle(const uint32_t generation) {
   }
 
   // Slot 0 covers the page a forward turn lands on, slot 1 the page a backward turn
-  // lands on. Both are worth building: a reader turns both ways, and one slot could only
-  // ever cover +1, which made every backward turn a guaranteed miss. A reading pace
-  // leaves room for both (~700 ms each); an unusually fast test pace cuts the second
-  // short, which is what the cancelled() check between them is for.
+  // lands on. Check for input between them so a new turn takes priority.
   auto forward = layout;
   ++forward.page;
   if (forward.page < static_cast<int>(section->pageCount)) buildPageCacheSlot(0, forward, generation);
@@ -2829,9 +2866,8 @@ void EpubReaderActivity::renderIdle(const uint32_t generation) {
   if (backward.page >= 0) buildPageCacheSlot(1, backward, generation);
 }
 
-// Build one page into one slot. Returns true when the slot ends up holding a finished
-// page; every other exit leaves it Skipped and logs why. Runs only from renderIdle(),
-// on the render task while holding the render lock. Cancellation must be bounded.
+// Build under the render lock. Skip unsupported pages until the key changes,
+// and allow an interrupted page to be retried after input settles.
 bool EpubReaderActivity::buildPageCacheSlot(const int slot, const ReaderPageCacheKey& key, const uint32_t generation) {
   const auto cancelled = [&] { return activityManager.idleRenderCancelled(generation); };
   if (pageCache_[slot].attempted(key)) {
@@ -2841,6 +2877,11 @@ bool EpubReaderActivity::buildPageCacheSlot(const int slot, const ReaderPageCach
   }
   pageCache_[slot].key = key;
   pageCache_[slot].state = ReaderPageCache::State::Skipped;
+  const ScopedCleanup retryInterrupted{[&] {
+    if (cancelled() && pageCache_[slot].state == ReaderPageCache::State::Skipped) {
+      pageCache_[slot].state = ReaderPageCache::State::Empty;
+    }
+  }};
 
   auto page = section->loadPage(key.page);
   if (!page) {
@@ -2851,22 +2892,31 @@ bool EpubReaderActivity::buildPageCacheSlot(const int slot, const ReaderPageCach
     LOG_DBG("ERS", "Page cache: slot %d, page %d cancelled after the load", slot, key.page);
     return false;
   }
+#if FREEINK_DEVICE_XUESU_300
+  // CSS boxes need Page::render's background and border passes. Keep them and
+  // image pages on the normal paint path rather than caching partial content.
+  if (page->hasImages() || std::any_of(page->elements.begin(), page->elements.end(), [](const auto& element) {
+        return element->getTag() == TAG_PageBorderBox;
+      })) return false;
+  auto& stash = pageCacheStash_[0];
+#else
+  auto& stash = pageCacheStash_[slot];
   if (page->hasImages()) {
     if (slot != 0 || !page->hasImagesNeedingDecode()) return false;
     const size_t bytes = renderer.getBufferSize();
     if (!bytes) return false;
-    if (!pageCacheStash_[slot]) {
+    if (!stash) {
       if (!memory::psramHasHeadroom(bytes, bytes, 16 * 1024)) return false;
-      pageCacheStash_[slot] = memory::makePsramByteBufferUninitializedNoThrow(bytes);
-      if (!pageCacheStash_[slot]) return false;  // Optional work must not disable the text cache.
+      stash = memory::makePsramByteBufferUninitializedNoThrow(bytes);
+      if (!stash) return false;  // Optional work must not disable the text cache.
     }
     if (cancelled()) return false;
     auto* live = renderer.getFrameBuffer();
-    memcpy(pageCacheStash_[slot].get(), live, bytes);
+    memcpy(stash.get(), live, bytes);
     const auto mode = renderer.getRenderMode();
     const ScopedCleanup restore{[&] {
       renderer.setRenderMode(mode);
-      memcpy(live, pageCacheStash_[slot].get(), bytes);
+      memcpy(live, stash.get(), bytes);
       ImageBlock::releaseRenderCache();
     }};
     uint32_t idleGeneration = generation;
@@ -2880,22 +2930,35 @@ bool EpubReaderActivity::buildPageCacheSlot(const int slot, const ReaderPageCach
             cancellation.isCancelled(), millis() - started);
     return false;  // Only .pxc is warmed; foreground still renders the grayscale image.
   }
+#endif
 
   const size_t bytes = renderer.getBufferSize();
   if (bytes == 0) return false;
   if (!pageCacheBase_[slot]) {
     constexpr size_t kContiguousReserve = 16 * 1024;
-    // Reserve the slots still to allocate; the forward slot is already charged for slot 1.
-    if (memory::psramHasHeadroom(static_cast<size_t>(kPageCacheSlots - slot) * 4 * bytes, bytes, kContiguousReserve)) {
+#if FREEINK_DEVICE_XUESU_300
+    // Only the two reusable BW bodies survive between builds. A shared scratch
+    // restores the live framebuffer on both success and cancellation.
+    const size_t planes = (!pageCacheBase_[0]) + (!pageCacheBase_[1]) + (!stash);
+#else
+    const size_t planes = static_cast<size_t>(kPageCacheSlots - slot) * 4;
+#endif
+    if (memory::psramHasHeadroom(planes * bytes, bytes, kContiguousReserve)) {
       pageCacheBase_[slot] = memory::makePsramByteBufferUninitializedNoThrow(bytes);
+#if !FREEINK_DEVICE_XUESU_300
       pageCacheLsb_[slot] = memory::makePsramByteBufferUninitializedNoThrow(bytes);
       pageCacheMsb_[slot] = memory::makePsramByteBufferUninitializedNoThrow(bytes);
-      if (!pageCacheStash_[slot]) pageCacheStash_[slot] = memory::makePsramByteBufferUninitializedNoThrow(bytes);
+#endif
+      if (!stash) stash = memory::makePsramByteBufferUninitializedNoThrow(bytes);
     }
-    if (!pageCacheBase_[slot] || !pageCacheLsb_[slot] || !pageCacheMsb_[slot] || !pageCacheStash_[slot]) {
+    if (!pageCacheBase_[slot] || !stash
+#if !FREEINK_DEVICE_XUESU_300
+        || !pageCacheLsb_[slot] || !pageCacheMsb_[slot]
+#endif
+    ) {
       freePageCache();
       pageCacheFailed_ = true;
-      LOG_ERR("ERS", "Page cache off: PSRAM allocation of %u B failed", static_cast<unsigned>(4 * bytes));
+      LOG_ERR("ERS", "Page cache off: insufficient PSRAM for %u B", static_cast<unsigned>(planes * bytes));
       return false;
     }
   }
@@ -2907,7 +2970,7 @@ bool EpubReaderActivity::buildPageCacheSlot(const int slot, const ReaderPageCach
 #ifdef ENABLE_CHINESE_VERSION
   if (fcm) fcm->consumeMissingChineseCodepoint();
 #endif
-  memcpy(pageCacheStash_[slot].get(), live, bytes);
+  memcpy(stash.get(), live, bytes);
   struct RestoreFrame {
     GfxRenderer& renderer;
     uint8_t* live;
@@ -2919,25 +2982,42 @@ bool EpubReaderActivity::buildPageCacheSlot(const int slot, const ReaderPageCach
       memcpy(live, stash, bytes);
       if (auto* cache = renderer.getFontCacheManager()) cache->clearCache();
     }
-  } restore{renderer, live, pageCacheStash_[slot].get(), bytes, renderer.getRenderMode()};
+  } restore{renderer, live, stash.get(), bytes, renderer.getRenderMode()};
   if (fcm) {
     fcm->clearCache();
     fcm->resetStats();
   }
 
-  // Load glyphs on demand: a whole-page prewarm cannot be interrupted. Check
-  // between elements instead; an individual SD read/glyph render must finish.
-  const auto renderPlane = [&](const GfxRenderer::RenderMode mode, uint8_t* target) {
+  const auto drawElements = [&] {
     if (cancelled()) return false;
-    renderer.setRenderMode(mode);
-    // clearScreen() reaches the HAL on Read Pico; this is scratch only.
-    memset(live, mode == GfxRenderer::BW ? 0xFF : 0x00, bytes);
     drawClippingHighlights(*page, key.spec.fontId, key.top, key.left, key.page);
     GfxRenderer::SyntheticBoldScope syntheticBold(renderer, key.fakeBold);
     for (const auto& element : page->elements) {
       if (cancelled()) return false;
       element->render(renderer, key.spec.fontId, key.left, key.top);
     }
+    return !cancelled();
+  };
+#if FREEINK_DEVICE_XUESU_300
+  // SD fonts construct kerning tables from this page's glyphs. Scan exactly
+  // the foreground body first so its predicted pixels match a normal paint.
+  std::optional<FontCacheManager::PrewarmScope> warm;
+  if (fcm && fcm->needsPrewarmScan(key.spec.fontId)) {
+    renderer.setRenderMode(GfxRenderer::BW);
+    warm.emplace(*fcm);
+    if (!drawElements()) {
+      warm->cancelScan();
+      return false;
+    }
+    warm->endScanAndPrewarm();
+  }
+#endif
+  const auto renderPlane = [&](const GfxRenderer::RenderMode mode, uint8_t* target) {
+    if (cancelled()) return false;
+    renderer.setRenderMode(mode);
+    // clearScreen() reaches the HAL on Read Pico; this is scratch only.
+    memset(live, mode == GfxRenderer::BW ? 0xFF : 0x00, bytes);
+    if (!drawElements()) return false;
     // Match foreground ordering: all text first, then the guide lines.
     for (const auto& element : page->elements) {
       if (cancelled()) return false;
@@ -2956,10 +3036,13 @@ bool EpubReaderActivity::buildPageCacheSlot(const int slot, const ReaderPageCach
     return !cancelled();
   };
 
-  if (!renderPlane(GfxRenderer::BW, pageCacheBase_[slot].get()) ||
-      !renderPlane(GfxRenderer::GRAYSCALE_LSB, pageCacheLsb_[slot].get()) ||
-      !renderPlane(GfxRenderer::GRAYSCALE_MSB, pageCacheMsb_[slot].get()) || cancelled())
+  if (!renderPlane(GfxRenderer::BW, pageCacheBase_[slot].get())) return false;
+#if !FREEINK_DEVICE_XUESU_300
+  if (!renderPlane(GfxRenderer::GRAYSCALE_LSB, pageCacheLsb_[slot].get()) ||
+      !renderPlane(GfxRenderer::GRAYSCALE_MSB, pageCacheMsb_[slot].get()))
     return false;
+#endif
+  if (cancelled()) return false;
 #ifdef ENABLE_CHINESE_VERSION
   pageCacheMissingCodepoint_[slot] = fcm ? fcm->consumeMissingChineseCodepoint() : 0;
 #endif
@@ -3054,22 +3137,14 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
       if (manager) manager->clearCache();
     }
   } rawFontCacheGuard;
-#if FREEINK_DEVICE_READPICO
+#if FREEINK_DEVICE_READPICO || FREEINK_DEVICE_XUESU_300
   const auto key = pageCacheKey(section ? section->currentPage : -1, orientedMarginTop, orientedMarginRight,
                                 orientedMarginBottom, orientedMarginLeft);
-  // Either slot may hold this page: slot 0 was built for it as a forward turn, slot 1
-  // as a backward one. Whichever matched is recorded, because the three plane copies
-  // below must read that slot and not assume one of them.
-  bool pageCacheHit = false;
-  if (pageCacheEligible()) {
-    for (int slot = 0; slot < kPageCacheSlots; ++slot) {
-      if (pageCache_[slot].ready(key)) {
-        pageCacheLiveSlot_ = slot;
-        pageCacheHit = true;
-        break;
-      }
-    }
-  }
+  pageCacheLiveSlot_ = findPageCacheSlot(key);
+  const bool pageCacheHit = pageCacheLiveSlot_ >= 0;
+#if FREEINK_DEVICE_XUESU_300
+  LOG_DBG("ERS", "Prediction page=%d hit=%u", key.page, static_cast<unsigned>(pageCacheHit));
+#endif
   ++renderEpoch_;
   renderedPageKey_ = key;
   renderedPageKey_.renderEpoch = renderEpoch_;
@@ -3101,6 +3176,11 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
                               SETTINGS.fakeBold == 0;
   const bool needsAnyGrayscale = absoluteGrayscale || needsTextGrayscale ||
                                  (overlayGrayscale && pageHasImages && !renderer.grayscaleReplacesFrame());
+#if FREEINK_DEVICE_XUESU_300
+  // Start the panel supply while drawing text. The scope also powers it down if the paint is cancelled.
+  HalDisplay::XuesuPagePrecharge precharge(!needsAnyGrayscale && !cleanImageBasePending && !page->hasImages() &&
+                                           !SETTINGS.readingBackgroundEnabled);
+#endif
   const auto grayscale = renderer.grayscaleCapabilities(absoluteGrayscale ? HalDisplay::GrayscaleMode::Absolute
                                                                           : HalDisplay::GrayscaleMode::Overlay);
   const bool tiledGrayscale = needsAnyGrayscale && grayscale.stripUploads;
@@ -3147,7 +3227,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
 
   if (SETTINGS.readingBackgroundEnabled && !readingBackground::load(renderer)) renderer.clearScreen();
 
-#if FREEINK_DEVICE_READPICO
+#if FREEINK_DEVICE_READPICO || FREEINK_DEVICE_XUESU_300
   if (pageCacheHit) {
     // The cache is the finished page, cleared margins and all, so no clearScreen
     // is needed on this path.
@@ -3159,7 +3239,7 @@ bool EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
     renderPageWithGuideLines();
   }
 #ifdef ENABLE_CHINESE_VERSION
-#if FREEINK_DEVICE_READPICO
+#if FREEINK_DEVICE_READPICO || FREEINK_DEVICE_XUESU_300
   const uint32_t missingCodepoint =
       pageCacheHit ? pageCacheMissingCodepoint_[pageCacheLiveSlot_] : fcm->consumeMissingChineseCodepoint();
 #else

@@ -60,6 +60,11 @@ void forEachBaseSetting(SettingVisitor visit, void* context) {
                          {StrId::STR_PAGES_1, StrId::STR_PAGES_5, StrId::STR_PAGES_10, StrId::STR_PAGES_15,
                           StrId::STR_PAGES_30, StrId::STR_NEVER},
                          "refreshFrequency", StrId::STR_CAT_DISPLAY));
+#if FREEINK_DEVICE_XUESU_300
+  emit(SettingInfo::Enum(StrId::STR_ADAPTIVE_FAST_REFRESH, &CrossPointSettings::xuesuAdaptiveFastRefresh,
+                         {StrId::STR_XUESU_FAST_STOCK, StrId::STR_XUESU_FAST_RAPID, StrId::STR_XUESU_FAST_CLEAR},
+                         "xuesuAdaptiveFastRefresh", StrId::STR_CAT_DISPLAY));
+#endif
   emit(SettingInfo::Enum(StrId::STR_UI_THEME, &CrossPointSettings::uiTheme, homeThemeValues(), "uiTheme",
                          StrId::STR_CAT_DISPLAY));
   emit(SettingInfo::Enum(StrId::STR_INX_RECENT_LAYOUT, &CrossPointSettings::inxRecentLayout,

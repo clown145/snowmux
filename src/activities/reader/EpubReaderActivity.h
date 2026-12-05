@@ -61,21 +61,19 @@ class EpubReaderActivity final : public ReaderActivity {
   int idlePrewarmPage = -1;
   unsigned long lastRenderCompleteMs = 0;
 
-#if FREEINK_DEVICE_READPICO
-  // Two slots of four reusable PSRAM frames each (~812 KiB total); too large for
-  // the render task's stack. The activity owns them and releases them in onExit().
-  //
-  // Two slots because the cache only pays off for the page the reader actually turns
-  // to, and a reader turns both ways. With one slot the build could only ever cover
-  // currentPage + 1, so every backward turn was a guaranteed miss -- measured: a
-  // session that alternated directions hit once in eight turns, while one that mostly
-  // advanced hit four in six. Slot 0 is the forward page (+1), slot 1 the backward
-  // one (-1); a human reading pace leaves room to build both (each takes ~700 ms).
+#if FREEINK_DEVICE_READPICO || FREEINK_DEVICE_XUESU_300
+  // Forward and backward bodies live in activity-owned PSRAM. Read Pico stores
+  // three planes per page plus scratch (~812 KiB total). Xuesu's BW cache uses
+  // two 15 KB bodies and one shared 15 KB scratch for the serial idle builds.
   static constexpr int kPageCacheSlots = 2;
   memory::ByteBuffer pageCacheBase_[kPageCacheSlots];
+#if FREEINK_DEVICE_XUESU_300
+  memory::ByteBuffer pageCacheStash_[1];
+#else
   memory::ByteBuffer pageCacheLsb_[kPageCacheSlots];
   memory::ByteBuffer pageCacheMsb_[kPageCacheSlots];
   memory::ByteBuffer pageCacheStash_[kPageCacheSlots];
+#endif
   ReaderPageCache pageCache_[kPageCacheSlots];
   // Which slot the hit test matched, so the three plane copies in renderContents()
   // read the same slot the test looked at rather than assuming slot 0.
@@ -89,6 +87,7 @@ class EpubReaderActivity final : public ReaderActivity {
 #endif
 
   bool pageCacheEligible() const;
+  int findPageCacheSlot(const ReaderPageCacheKey& key) const;
   ReaderPageCacheKey pageCacheKey(int page, int top, int right, int bottom, int left) const;
   uint32_t idleRenderDelayMs() const override;
   void renderIdle(uint32_t generation) override;

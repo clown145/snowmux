@@ -86,7 +86,7 @@ def inject_version(env):
         return
 
     project_dir = env['PROJECT_DIR']
-    if env.get('PIOENV') == 'xuesu_300':
+    if env.get('PIOENV') in ('xuesu_300', 'xuesu_300_pulse_lab'):
         tag = os.environ.get('XUESU_RELEASE_TAG')
         if tag:
             match = re.fullmatch(r'xuesu-v([0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9})', tag)
