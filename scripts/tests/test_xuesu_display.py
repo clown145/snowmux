@@ -342,109 +342,9 @@ int main() {
   assert(driver.opticalState() == OpticalState::Bw && payloads(0x20)[0][0] == 11);
 ''')
 
-    def test_adaptive_fast_static_pages_through_panel_entry_points(self):
+    def test_clear_default_waveform_and_warm_bus(self):
         self.run_panel_program(r'''
-  setXuesu300RefreshProfile(XuesuRefreshProfile::Clear);
-  std::array<uint8_t, 15'000> page;
-  page.fill(0xff);
-  const auto show = [&](RefreshMode mode) {
-    trace.clear();
-    driver.displayWithContext(bus, page.data(), nullptr, mode, false, RefreshContext::ContinuousReading);
-  };
-  const auto singlePlane = [](int cmd) {
-    const auto planes = payloads(cmd);
-    assert(planes.size() == 1 && planes[0].size() == 15'000);
-    return planes[0];
-  };
-  const auto settled = [&](bool boost) {
-    const size_t count = boost ? 48 : 40;
-    assert(driver.displayCommitted() && driver.opticalState() == OpticalState::Bw);
-    assert(payloads(0x17).size() == 1 && payloads(0x02).size() == 1);
-    assert(payloads(0x30).back() == std::vector<uint8_t>{0x1f});
-    assert(scans(0) == std::vector<uint8_t>(count, 0));
-    assert(scans(1) == std::vector<uint8_t>(count, 0));
-    const auto black = scans(3), white = scans(4);
-    assert(black.size() == count && white.size() == count);
-    assert(std::count(black.begin(), black.end(), 1) == 30 && std::count(black.begin(), black.end(), 2) == 0);
-    assert(std::count(white.begin(), white.end(), 2) == 40 && std::count(white.begin(), white.end(), 1) == 0);
-    if (boost) {
-      const auto extended = scans(2);
-      assert(extended.size() == count && std::count(extended.begin(), extended.end(), 2) == 40);
-      assert(std::all_of(extended.begin(), extended.begin() + 16, [](int s) { return s == 2; }));
-      assert(std::all_of(extended.begin() + 16, extended.begin() + 24, [](int s) { return s == 0; }));
-      assert(std::all_of(white.begin() + 8, white.begin() + 16, [](int s) { return s == 0; }));
-    }
-  };
-
-  // Unknown optical state first needs a clean baseline. A selected fast turn
-  // must settle without a further callback even when the caller is asynchronous.
-  show(RefreshMode::Fast);
-  assert(driver.displayCommitted() && payloads(0x20)[0][0] == 11);
-  page[0] = 0x7f;
-  page.back() = 0xfe;
-  trace.clear();
-  assert(!driver.displayStartWithContext(bus, page.data(), nullptr, RefreshMode::Fast, false,
-                                         RefreshContext::ContinuousReading));
-  settled(false);
-  auto old = singlePlane(0x10), next = singlePlane(0x13);
-  assert(old == std::vector<uint8_t>(15'000, 0xff));
-  assert(next.front() == 0x7f && next.back() == 0xfe);
-  assert(std::all_of(next.begin() + 1, next.end() - 1, [](int p) { return p == 0xff; }));
-  show(RefreshMode::Fast);
-  assert(trace.empty());
-
-  // Window refreshes supply the whole current framebuffer. Include a
-  // black-to-white, a white-to-black and an unchanged black in one request.
-  page[0] = 0xbf;
-  trace.clear();
-  driver.displayWindow(bus, page.data(), nullptr, 0, 0, 8, 1, false);
-  settled(false);
-  old = singlePlane(0x10);
-  next = singlePlane(0x13);
-  assert(old.back() == 0xfe && next.back() == 0xfc);
-  assert(old.front() == 0xff && next.front() == 0xff);
-
-  // Exactly 5,000 mature black pixels return to white. A previously white
-  // pixel turning black in the same activation still gets the ordinary B30.
-  page.fill(0xff);
-  std::fill_n(page.begin(), 625, 0);
-  show(RefreshMode::Full);
-  assert(payloads(0x20)[0][0] == 11);
-  delay(1000);
-  page.fill(0xff);
-  page.back() = 0xfe;
-  show(RefreshMode::Fast);
-  settled(true);
-  old = singlePlane(0x10);
-  next = singlePlane(0x13);
-  assert(std::all_of(old.end() - 625, old.end(), [](int p) { return p == 0; }));
-  assert(std::all_of(next.end() - 625, next.end(), [](int p) { return p == 0xff; }));
-  assert(next.front() == 0x7f && old.front() == 0xff);
-  show(RefreshMode::Fast);
-  assert(trace.empty());
-
-  setXuesu300RefreshProfile(XuesuRefreshProfile::Stock);
-  page.back() = 0xff;
-  show(RefreshMode::Fast);
-  assert(driver.displayCommitted() && payloads(0x20)[0][0] == 22);
-  setXuesu300RefreshProfile(XuesuRefreshProfile::Clear);
-  page.back() = 0xfe;
-  show(RefreshMode::Half);
-  assert(driver.displayCommitted() && payloads(0x20)[0][0] == 11);
-  page.back() = 0xfd;
-  holdBusyAt = activations + 1;
-  show(RefreshMode::Fast);
-  assert(!driver.displayCommitted() && driver.opticalState() == OpticalState::Unknown);
-  show(RefreshMode::Fast);
-  assert(driver.displayCommitted() && payloads(0x20)[0][0] == 11);
-  show(RefreshMode::Fast);
-  assert(trace.empty());
-''')
-
-    def test_rapid_reader_waveform_and_warm_bus(self):
-        self.run_panel_program(r'''
-  // The first ordinary user request establishes the visible old frame. The
-  // next page can reuse the initialized controller with the panel powered off.
+  // Default profile is Clear (W40/B30 at 200 Hz) with 10 MHz SPI and warm-bus reuse.
   std::array<uint8_t, 15'000> page;
   page.fill(0xff);
   const auto show = [&](RefreshMode mode) {
@@ -452,16 +352,115 @@ int main() {
     driver.displayWithContext(bus, page.data(), nullptr, mode, false, RefreshContext::ContinuousReading);
     assert(driver.displayCommitted() && bus.spiHz() == 4'000'000);
   };
-  const auto checkRapid = [&](bool extended) {
-    const size_t n = extended ? 16 : 12;
+  const auto singlePlane = [](int cmd) {
+    const auto planes = payloads(cmd);
+    assert(planes.size() == 1 && planes[0].size() == 15'000);
+    return planes[0];
+  };
+  const auto checkClear = [&] {
+    assert(driver.displayCommitted() && driver.opticalState() == OpticalState::Bw);
+    assert(payloads(0x17).size() == 1 && payloads(0x17)[0] == std::vector<uint8_t>{0xa5});
+    assert(payloads(0x12).empty() && payloads(0x02).size() == 1);
+    assert(payloads(0x30).back() == std::vector<uint8_t>{0x1f});
+    assert(payloads(0x50).back() == std::vector<uint8_t>{0xd7});
+    assert(scans(0) == std::vector<uint8_t>(40, 0));
+    assert(scans(1) == std::vector<uint8_t>(40, 0));
+    assert(scans(2) == std::vector<uint8_t>(40, 2));
+    assert(scans(4) == std::vector<uint8_t>(40, 0));
+    const auto black = scans(3);
+    assert(black.size() == 40 && std::count(black.begin(), black.end(), 1) == 30 &&
+           std::count(black.begin(), black.end(), 2) == 0);
+    for (size_t slot = 0; slot < 5; ++slot) {
+      for (size_t i = 0; i < 6; ++i) assert(black[slot * 8 + i] == 1);
+      for (size_t i = 6; i < 8; ++i) assert(black[slot * 8 + i] == 0);
+    }
+    for (const auto& command : trace) {
+      if (command.code == 0x10 || command.code == 0x13) {
+        assert(command.spiHz == 10'000'000 && command.bytes.size() == 15'000);
+      }
+    }
+  };
+
+  // Unknown optical state first needs a clean baseline. A selected fast turn
+  // must settle without a further callback even when the caller is asynchronous.
+  show(RefreshMode::Fast);
+  assert(payloads(0x20)[0][0] == 11);
+  const auto initialResets = resets;
+  page[0] = 0x7f;
+  page.back() = 0xfe;
+  trace.clear();
+  assert(!driver.displayStartWithContext(bus, page.data(), nullptr, RefreshMode::Fast, false,
+                                         RefreshContext::ContinuousReading));
+  checkClear();
+  assert(resets == initialResets);
+  auto old = singlePlane(0x10), next = singlePlane(0x13);
+  assert(old == std::vector<uint8_t>(15'000, 0xff));
+  assert(next.front() == 0x7f && next.back() == 0xfe);
+  assert(std::all_of(next.begin() + 1, next.end() - 1, [](int p) { return p == 0xff; }));
+  trace.clear();
+  driver.displayWithContext(bus, page.data(), nullptr, RefreshMode::Fast, false, RefreshContext::ContinuousReading);
+  assert(trace.empty() && resets == initialResets);
+
+  // Window refreshes supply the whole current framebuffer. Raw OLD/NEW planes
+  // map directly to UC8276C banks: 11 HOLD, 01 W40, 10 B30, 00 HOLD.
+  page[0] = 0xbf;
+  trace.clear();
+  driver.displayWindow(bus, page.data(), nullptr, 0, 0, 8, 1, false);
+  checkClear();
+  assert(resets == initialResets);
+  old = singlePlane(0x10);
+  next = singlePlane(0x13);
+  assert(old.back() == 0xfe && next.back() == 0xfd);
+  assert(old.front() == 0x7f && next.front() == 0x7f);
+
+  // Switching to Stock uses stockFastLut at 4 MHz with hardware reset.
+  setXuesu300RefreshProfile(XuesuRefreshProfile::Stock);
+  page.back() = 0xff;
+  show(RefreshMode::Fast);
+  assert(payloads(0x20)[0][0] == 22 && resets > initialResets);
+  for (const auto& command : trace) assert(command.spiHz == 4'000'000);
+
+  setXuesu300RefreshProfile(XuesuRefreshProfile::Clear);
+  page.back() = 0xfe;
+  show(RefreshMode::Half);
+  assert(payloads(0x20)[0][0] == 11);
+  for (const auto& command : trace) assert(command.spiHz == 4'000'000);
+  page.back() = 0xfd;
+  holdBusyAt = activations + 1;
+  trace.clear();
+  driver.displayWithContext(bus, page.data(), nullptr, RefreshMode::Fast, false, RefreshContext::ContinuousReading);
+  assert(!driver.displayCommitted() && driver.opticalState() == OpticalState::Unknown && bus.spiHz() == 4'000'000);
+  show(RefreshMode::Fast);
+  assert(payloads(0x20)[0][0] == 11);
+  trace.clear();
+  driver.displayWithContext(bus, page.data(), nullptr, RefreshMode::Fast, false, RefreshContext::ContinuousReading);
+  assert(trace.empty());
+''')
+
+    def test_rapid_promotes_post_stock_turn_then_runs_w28_b20_without_pixel_gate(self):
+        self.run_panel_program(r'''
+  setXuesu300RefreshProfile(XuesuRefreshProfile::Rapid);
+  std::array<uint8_t, 15'000> page;
+  page.fill(0xff);
+  const auto show = [&](RefreshMode mode) {
+    trace.clear();
+    driver.displayWithContext(bus, page.data(), nullptr, mode, false, RefreshContext::ContinuousReading);
+    assert(driver.displayCommitted() && bus.spiHz() == 4'000'000);
+  };
+  const auto checkWaveform = [&](bool promotedClear) {
+    const size_t n = promotedClear ? 40 : 28;
     assert(scans(0) == std::vector<uint8_t>(n, 0));
     assert(scans(1) == std::vector<uint8_t>(n, 0));
-    const auto black = scans(3), white = scans(4);
-    assert(black.size() == n && std::count(black.begin(), black.end(), 1) == 12);
-    assert(std::count(black.begin(), black.end(), 0) == static_cast<int>(n) - 12);
-    assert(white.size() == n && std::count(white.begin(), white.end(), 2) == 8);
-    assert(std::count(white.begin(), white.end(), 0) == static_cast<int>(n) - 8);
-    if (extended) assert(scans(2) == std::vector<uint8_t>(16, 2));
+    assert(scans(2) == std::vector<uint8_t>(n, 2));
+    assert(scans(4) == std::vector<uint8_t>(n, 0));
+    const auto black = scans(3);
+    assert(black.size() == n && std::count(black.begin(), black.end(), 2) == 0);
+    if (promotedClear) {
+      assert(std::count(black.begin(), black.end(), 1) == 30);
+    } else {
+      assert(std::all_of(black.begin(), black.begin() + 20, [](int s) { return s == 1; }));
+      assert(std::all_of(black.begin() + 20, black.end(), [](int s) { return s == 0; }));
+    }
     assert(payloads(0x30).back() == std::vector<uint8_t>{0x1f});
     assert(payloads(0x50).back() == std::vector<uint8_t>{0xd7});
     assert(payloads(0x10).size() == 1 && payloads(0x13).size() == 1);
@@ -476,32 +475,37 @@ int main() {
   show(RefreshMode::Fast);
   assert(payloads(0x20)[0][0] == 11);
   const auto initialResets = resets;
-  // Exactly 5,000 new black pixels, plus an isolated asymmetric bit.
-  std::fill_n(page.begin(), 625, 0);
+  // First fast turn immediately after a stock full refresh promotes to Clear (W40/B30).
+  page[0] = 0xfe;
+  show(RefreshMode::Fast);
+  checkWaveform(true);
+  assert(resets == initialResets);
+  // Subsequent rapid turns run W28/B20 even with a single changed pixel and zero dwell.
+  page[0] = 0xff;
   page.back() = 0xfe;
   show(RefreshMode::Fast);
-  checkRapid(false);
-  assert(resets == initialResets);
-  assert(payloads(0x10)[0] == std::vector<uint8_t>(15'000, 0xff));
-  const auto blackNew = payloads(0x13)[0];
-  assert(blackNew.front() == 0x7f);
-  assert(std::all_of(blackNew.end() - 625, blackNew.end(), [](int v) { return v == 0; }));
-  delay(301);
-  std::fill_n(page.begin(), 625, 0xff);
-  page.back() = 0xfc;  // Adjacent unchanged black, new black on same wire byte.
-  show(RefreshMode::Fast);
-  checkRapid(true);
+  checkWaveform(false);
   assert(resets == initialResets);
   const auto old = payloads(0x10)[0], next = payloads(0x13)[0];
-  assert(old.front() == 0xff && next.front() == 0xbf);
-  assert(std::all_of(old.end() - 625, old.end(), [](int v) { return v == 0; }));
-  assert(std::all_of(next.end() - 625, next.end(), [](int v) { return v == 0xff; }));
-  show(RefreshMode::Fast);
+  assert(old.back() == 0x7f && next.back() == 0xff);
+  assert(old.front() == 0xff && next.front() == 0x7f);
+  // Identical page skips the bus.
+  trace.clear();
+  driver.displayWithContext(bus, page.data(), nullptr, RefreshMode::Fast, false, RefreshContext::ContinuousReading);
   assert(trace.empty() && resets == initialResets);
-  // The periodic clean page keeps its original SPI clock, waveform and reset.
+  // A periodic clean page re-arms the single post-stock Clear promotion.
   show(RefreshMode::Half);
   assert(payloads(0x20)[0][0] == 11 && resets > initialResets);
   for (const auto& command : trace) assert(command.spiHz == 4'000'000);
+  const auto afterHalfResets = resets;
+  page[0] = 0xfc;
+  show(RefreshMode::Fast);
+  checkWaveform(true);
+  assert(resets == afterHalfResets);
+  page[0] = 0xff;
+  show(RefreshMode::Fast);
+  checkWaveform(false);
+  assert(resets == afterHalfResets);
 ''')
 
     def test_rapid_cold_seed_and_recovery_after_busy_failure(self):
@@ -549,43 +553,48 @@ int main() {
   const unsigned initialResets = resets;
   powerOnLag = 3;
   powerOnMs = 40;
-  for (const bool extended : {false, true}) {
-    trace.clear();
-    assert(beginXuesu300PagePrecharge());
-    assert(trace.back().code == 0x04 && trace.back().spiHz == 4'000'000);
-    assert(bus.spiHz() == 4'000'000 && digitalRead(0) == LOW);
-    assert(payloads(0x10).empty() && payloads(0x13).empty() && payloads(0x12).empty());
-    const size_t count = trace.size();
-    assert(!beginXuesu300PagePrecharge() && trace.size() == count);
-    // An ordinary reader turn can finish rendering before PON releases BUSY,
-    // or it can consume the full lead time before handing off the frame.
-    delay(extended ? 50 : 5);
-    std::fill_n(page.begin(), 625, extended ? 0xff : 0);
-    trace.clear();
-    driver.display(bus, page.data(), nullptr, RefreshMode::Fast, false);
-    assert(driver.displayCommitted() && driver.opticalState() == OpticalState::Bw);
-    assert(bus.spiHz() == 4'000'000 && digitalRead(0) == HIGH && resets == initialResets);
-    std::vector<uint8_t> planeAndPower;
-    for (const auto& command : trace) {
-      assert(!command.busy);
-      if (command.code == 0x10 || command.code == 0x13) {
-        assert(command.spiHz == 10'000'000 && command.bytes.size() == 15'000);
+  for (const auto profile : {XuesuRefreshProfile::Clear, XuesuRefreshProfile::Rapid}) {
+    setXuesu300RefreshProfile(profile);
+    for (int step = 0; step < 2; ++step) {
+      trace.clear();
+      assert(beginXuesu300PagePrecharge());
+      assert(trace.back().code == 0x04 && trace.back().spiHz == 4'000'000);
+      assert(bus.spiHz() == 4'000'000 && digitalRead(0) == LOW);
+      assert(payloads(0x10).empty() && payloads(0x13).empty() && payloads(0x12).empty());
+      const size_t count = trace.size();
+      assert(!beginXuesu300PagePrecharge() && trace.size() == count);
+      // An ordinary reader turn can finish rendering before PON releases BUSY,
+      // or it can consume the full lead time before handing off the frame.
+      delay(step ? 50 : 5);
+      std::fill_n(page.begin(), 625, step ? 0xff : 0);
+      trace.clear();
+      driver.display(bus, page.data(), nullptr, RefreshMode::Fast, false);
+      assert(driver.displayCommitted() && driver.opticalState() == OpticalState::Bw);
+      assert(bus.spiHz() == 4'000'000 && digitalRead(0) == HIGH && resets == initialResets);
+      std::vector<uint8_t> planeAndPower;
+      for (const auto& command : trace) {
+        assert(!command.busy);
+        if (command.code == 0x10 || command.code == 0x13) {
+          assert(command.spiHz == 10'000'000 && command.bytes.size() == 15'000);
+        }
+        if (command.code == 0x10 || command.code == 0x13 || command.code == 0x04 || command.code == 0x12 ||
+            command.code == 0x17 || command.code == 0x02) planeAndPower.push_back(command.code);
       }
-      if (command.code == 0x10 || command.code == 0x13 || command.code == 0x04 || command.code == 0x12 ||
-          command.code == 0x17 || command.code == 0x02) planeAndPower.push_back(command.code);
+      assert((planeAndPower == std::vector<uint8_t>{0x10, 0x13, 0x12, 0x02}));
+      const bool expectClear = profile == XuesuRefreshProfile::Clear;
+      const size_t periods = expectClear ? 40 : 28;
+      assert(scans(0) == std::vector<uint8_t>(periods, 0));
+      assert(scans(1) == std::vector<uint8_t>(periods, 0));
+      assert(scans(2) == std::vector<uint8_t>(periods, 2));
+      assert(scans(4) == std::vector<uint8_t>(periods, 0));
+      const auto newInk = scans(3);
+      assert(newInk.size() == periods && std::count(newInk.begin(), newInk.end(), 1) == (expectClear ? 30 : 20));
+      const auto old = payloads(0x10)[0], next = payloads(0x13)[0];
+      assert(old.back() == (step ? 0 : 0xff) && next.back() == (step ? 0xff : 0));
+      trace.clear();
+      cancelXuesu300PagePrecharge();
+      assert(trace.empty());
     }
-    assert((planeAndPower == std::vector<uint8_t>{0x10, 0x13, 0x12, 0x02}));
-    const auto newInk = scans(3), oldInk = scans(4);
-    const size_t periods = extended ? 16 : 8;
-    assert(newInk.size() == periods && std::count(newInk.begin(), newInk.end(), 1) == (extended ? 12 : 8));
-    assert(oldInk.size() == periods && std::count(oldInk.begin(), oldInk.end(), 2) == 8);
-    if (extended) assert(scans(2) == std::vector<uint8_t>(16, 2));
-    const auto old = payloads(0x10)[0], next = payloads(0x13)[0];
-    assert(old.back() == (extended ? 0 : 0xff) && next.back() == (extended ? 0xff : 0));
-    trace.clear();
-    cancelXuesu300PagePrecharge();
-    assert(trace.empty());
-    delay(301);
   }
 ''')
 
@@ -684,8 +693,9 @@ int main() {
   assert(driver.displayCommitted() && payloads(0x20)[0][0] == 11);
 ''')
 
-    def test_adaptive_fast_oom_fallback_and_gray_exit(self):
+    def test_accelerated_fast_needs_no_psram_and_recovers_after_gray(self):
         self.run_panel_program(r'''
+  // Accelerated Clear/Rapid stream raw OLD/NEW planes without PSRAM history buffers.
   std::array<uint8_t, 15'000> page;
   page.fill(0xff);
   heapSize = 0;
@@ -693,7 +703,7 @@ int main() {
   page[0] = 0x80;
   driver.display(bus, page.data(), nullptr, RefreshMode::Fast, false);
   assert(driver.displayCommitted() && driver.opticalState() == OpticalState::Bw);
-  assert(payloads(0x20).size() == 1 && payloads(0x20)[0][0] == 22);
+  assert(scans(2) == std::vector<uint8_t>(40, 2));
   assert(payloads(0x10)[0].back() == 0xff && payloads(0x13)[0].back() == 0x01);
   trace.clear();
   driver.display(bus, page.data(), nullptr, RefreshMode::Fast, false);

@@ -672,7 +672,7 @@ class CrossPointSettings : public PersistableStore<CrossPointSettings> {
   uint16_t keyboardLayouts = 0;
 #if FREEINK_DEVICE_XUESU_300
   uint16_t xuesuBatteryFullMv = 0;
-  uint8_t xuesuAdaptiveFastRefresh = static_cast<uint8_t>(XuesuRefreshProfile::Rapid);
+  uint8_t xuesuAdaptiveFastRefresh = static_cast<uint8_t>(XuesuRefreshProfile::Clear);
   XuesuRefreshProfile xuesuRefreshProfile() const { return static_cast<XuesuRefreshProfile>(xuesuAdaptiveFastRefresh); }
   bool xuesuReaderStatusBarHidden = false;
   bool xuesuXtcStatusBarRestoreTop = false;

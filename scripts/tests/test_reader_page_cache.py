@@ -75,6 +75,7 @@ int main(){
         source = READER.read_text()
         functions = '\n'.join(method(source, name) for name in (
             'bool EpubReaderActivity::pageCacheEligible(',
+            'uint32_t EpubReaderActivity::idleRenderDelayMs(',
             'ReaderPageCacheKey EpubReaderActivity::pageCacheKey(',
             'int EpubReaderActivity::findPageCacheSlot(',
             'void EpubReaderActivity::freePageCache(',
@@ -120,7 +121,7 @@ struct Settings {
   uint8_t readingGuideLineEnabled=0, readingGuideLineStyle=0;
   int8_t readingGuideLineOffset=0;
   bool grayReadingText=false;
-  XuesuRefreshProfile profile=XuesuRefreshProfile::Rapid;
+  XuesuRefreshProfile profile=XuesuRefreshProfile::Clear;
   XuesuRefreshProfile xuesuRefreshProfile() const {return profile;}
   ReaderRenderSpec spec;
 } SETTINGS;
@@ -254,6 +255,7 @@ struct EpubReaderActivity {
     assert(pageNumber >= 0 && pageNumber < static_cast<int>(section->pageCount));
   }
   bool pageCacheEligible() const;
+  uint32_t idleRenderDelayMs() const;
   int findPageCacheSlot(const ReaderPageCacheKey&) const;
   ReaderPageCacheKey pageCacheKey(int,int,int,int,int) const;
   void freePageCache();
@@ -362,10 +364,14 @@ int main() {
   {EpubReaderActivity r; r.section->building=true; CLIPPINGS.present=true; r.renderIdle(0);
    assert(r.section->loads==0 && memory::live==0);}
   reset();
-  {EpubReaderActivity r; r.renderIdle(0); SETTINGS.grayReadingText=true; assert(!r.consume());}
-  for(auto profile: {XuesuRefreshProfile::Stock, XuesuRefreshProfile::Clear}) {
-    reset(); EpubReaderActivity r; r.renderIdle(0); SETTINGS.profile=profile; assert(!r.consume());
+  {EpubReaderActivity r; r.renderIdle(0); SETTINGS.grayReadingText=true; assert(!r.consume() && r.idleRenderDelayMs()==0);}
+  for(auto profile: {XuesuRefreshProfile::Clear, XuesuRefreshProfile::Rapid}) {
+    reset(); SETTINGS.profile=profile; EpubReaderActivity r;
+    assert(r.idleRenderDelayMs()==60);
+    r.renderIdle(0); assert(r.consume());
   }
+  {reset(); EpubReaderActivity r; r.renderIdle(0); SETTINGS.profile=XuesuRefreshProfile::Stock;
+   assert(!r.consume() && r.idleRenderDelayMs()==0);}
 #else
   {EpubReaderActivity r; r.section->images=true;auto original=r.renderer.frame;
    imageWarms=0;cancelImage=true;r.renderIdle(0);cancelImage=false;

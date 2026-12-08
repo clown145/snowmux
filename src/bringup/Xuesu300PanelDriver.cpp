@@ -9,7 +9,6 @@
 #include <array>
 #include <cstring>
 
-#include "XuesuFastPage.h"
 #include "boards/Xuesu300Board.h"
 #include "boards/XuesuRefreshProfile.h"
 
@@ -31,63 +30,48 @@ constexpr uint8_t kPagePll200Hz = 0x1f;
 enum class GrayPass { Main, DarkAdjustment };
 enum class GrayUpdate { Absolute, Differential };
 
-// One UC8276C activation settles a stationary target through all five v22
-// slots. The third group repeats three times. The frame counts are common to
-// every bank, including VCOM; only the voltage selections differ.
-constexpr PageWaveform makeFastPageWaveform(bool extended) {
+// Direct UC8276C 200 Hz (5 ms/scan) fast waveforms using raw OLD (0x10) and
+// NEW (0x13) planes, matching stockFastLut bank assignments:
+//   bank 0 (0x20): VCOM_DC
+//   bank 1 (0x21): WW (11, unchanged white) -> HOLD
+//   bank 2 (0x22): BW (01, black -> white)  -> white erase
+//   bank 3 (0x23): WB (10, white -> black)  -> black drive
+//   bank 4 (0x24): BB (00, unchanged black) -> HOLD
+//
+// Clear preserves the hardware-verified five-slot B30/W40 dose (5 * (B6+H2)
+// black, continuous W40 white across 40 scans = 200 ms) without the video
+// repay gap. Every changed pixel receives the full dose.
+constexpr PageWaveform makeClearPageWaveform() {
   PageWaveform lut{};
   for (size_t bank = 0; bank < lut.size(); ++bank) {
-    const bool turnsWhite = bank == 2 || bank == 4;
     const uint8_t hold = stockFastLut[bank == 0 ? 0 : 1][1] & 0xc0;
-    const uint8_t drive = stockFastLut[turnsWhite ? 2 : bank][1] & 0xc0;
-    for (size_t group = 0; group < 3; ++group) {
-      uint8_t* slot = lut[bank].data() + group * 7;
-      // The eligible (01) bank gets its second W8 early, then skips slot 2.
-      const bool repay = extended && bank == 2 && group == 1;
-      slot[0] = group == 2 ? 3 : 1;
-      slot[1] = (repay ? hold : drive) | 6;
-      slot[2] = (turnsWhite && !repay ? drive : hold) | 2;
-      slot[5] = 1;
-      if (extended && group == 0) {
-        slot[3] = (bank == 2 ? drive : hold) | 8;
-        slot[6] = 1;
-      }
-    }
+    const uint8_t drive = stockFastLut[bank][1] & 0xc0;
+    auto& group = lut[bank];
+    group[0] = 5;
+    group[1] = drive | 6;
+    group[2] = (bank == 2 ? drive : hold) | 2;
+    group[5] = 1;
   }
   return lut;
 }
 
-constexpr auto kFastPageWaveform = makeFastPageWaveform(false);
-constexpr auto kExtendedPageWaveform = makeFastPageWaveform(true);
-
-enum class RapidDose { Reading8, Standard12, Extended16 };
-
-// The longest transition sets each group's duration. Ordinary returns get W8.
-// Use all eight scans for black on a short text page, or B12 when the group
-// has room. Only a history-qualified return takes the full W16.
-constexpr PageWaveform makeRapidPageWaveform(RapidDose dose) {
+// Rapid delivers B20/W28 across 28 scans (140 ms) to every changed pixel,
+// without any pixel-count or dwell gate that would drop back to W8/B8.
+constexpr PageWaveform makeRapidPageWaveform() {
   PageWaveform lut{};
   for (size_t bank = 0; bank < lut.size(); ++bank) {
     const uint8_t hold = stockFastLut[bank == 0 ? 0 : 1][1] & 0xc0;
-    const uint8_t drive = stockFastLut[bank == 4 ? 2 : bank][1] & 0xc0;
+    const uint8_t drive = stockFastLut[bank][1] & 0xc0;
     auto& group = lut[bank];
     group[0] = group[5] = 1;
-    group[1] = drive | 8;
-    if (dose != RapidDose::Reading8) {
-      const bool keepDriving = bank == 3 || (dose == RapidDose::Extended16 && bank == 2);
-      group[2] = (keepDriving ? drive : hold) | 4;
-    }
-    if (dose == RapidDose::Extended16) {
-      group[3] = (bank == 2 ? drive : hold) | 4;
-      group[6] = 1;
-    }
+    group[1] = drive | 20;
+    group[2] = (bank == 2 ? drive : hold) | 8;
   }
   return lut;
 }
 
-constexpr auto kReadingPageWaveform = makeRapidPageWaveform(RapidDose::Reading8);
-constexpr auto kRapidPageWaveform = makeRapidPageWaveform(RapidDose::Standard12);
-constexpr auto kRapidExtendedPageWaveform = makeRapidPageWaveform(RapidDose::Extended16);
+constexpr auto kClearPageWaveform = makeClearPageWaveform();
+constexpr auto kRapidPageWaveform = makeRapidPageWaveform();
 
 uint8_t changedGrayPixels(const uint8_t* previous, size_t index, uint8_t low, uint8_t high) {
   if (!previous) return ~(low & high);  // Compare against the white page established by the clean refresh.
@@ -1343,8 +1327,8 @@ class Xuesu300PanelDriver final : public PanelDriver {
     pulse.stop();
 #endif
     clearGrayHistory();
-    releaseFastHistory();
     bwRegistersReady = false;
+    previousNeedsFullClear = false;
     optical = OpticalState::Unknown;
     committed = false;
   }
@@ -1362,16 +1346,16 @@ class Xuesu300PanelDriver final : public PanelDriver {
     if (profile == refreshProfile) return;
     cancelPagePrecharge();
     refreshProfile = profile;
-    releaseFastHistory();
   }
 
   bool beginPagePrecharge() {
     if (!panelBus || precharging || !bwRegistersReady || optical != OpticalState::Bw ||
-        refreshProfile != XuesuRefreshProfile::Rapid || panelBus->isBusy()) return false;
+        !xuesuUsesAcceleratedFastRefresh(refreshProfile) || panelBus->isBusy()) {
+      return false;
+    }
 #if CROSSMUX_XUESU_PULSE_LAB
     if (pulse.active()) return false;
 #endif
-    if (!ensureFastHistory()) return false;
     writePanelRegisters(*panelBus, kPagePll200Hz);
     panelBus->cmd(0x04);
     if (!waitPanel(*panelBus, true, 20)) {
@@ -1397,7 +1381,7 @@ class Xuesu300PanelDriver final : public PanelDriver {
     clearGrayHistory();
     bwRegistersReady = false;
     std::memcpy(previous.data(), framebuffer, previous.size());
-    resetFastBaseline();
+    previousNeedsFullClear = true;
     optical = OpticalState::Bw;
     committed = true;
   }
@@ -1430,7 +1414,6 @@ class Xuesu300PanelDriver final : public PanelDriver {
     if (grayPlanes) return;
     // The two selector planes are reused for both stock passes. Only 50 bytes
     // at a time are sent to SPI, so the full staging buffer can live in PSRAM.
-    if (fastStorage && !memory::psramHasHeadroom(2 * kPlaneBytes, 2 * kPlaneBytes, 0)) releaseFastHistory();
     if (memory::psramHasHeadroom(2 * kPlaneBytes, 2 * kPlaneBytes, 0)) {
       grayPlanes = memory::makePsramByteBufferUninitializedNoThrow(2 * kPlaneBytes);
     }
@@ -1492,14 +1475,13 @@ class Xuesu300PanelDriver final : public PanelDriver {
     cancelPagePrecharge();
     bwRegistersReady = false;
     clearGrayHistory();
-    releaseFastHistory();
     optical = OpticalState::Unknown;
     committed = false;
     if (!panelBus || !pulse.begin(*panelBus)) return false;
     // Begin physically established this stock baseline. The first pulse
     // submission invalidates it; stock references can compare from white.
     previous.fill(0xff);
-    resetFastBaseline();
+    previousNeedsFullClear = true;
     optical = OpticalState::Bw;
     committed = true;
     return true;
@@ -1565,35 +1547,6 @@ class Xuesu300PanelDriver final : public PanelDriver {
     return false;
   }
 
-  void releaseFastHistory() {
-    fastHistory.reset(nullptr, 0);
-    fastStorage.reset();
-    fastAllocationAttempted = false;
-  }
-
-  void resetFastBaseline() {
-    bwCommittedMs = millis();
-    fastHistory.reset(fastStorage.get(), bwCommittedMs);
-  }
-
-  bool ensureFastHistory() {
-    if (fastStorage) return true;
-    if (fastAllocationAttempted) return false;
-    fastAllocationAttempted = true;
-    // Keep two prior 15 KB BW targets in PSRAM; the existing OLD plane is the
-    // third. Reuse them across page turns, stream both selectors a row at a time.
-    constexpr size_t bytes = xuesuFastPage::kHistoryBytes;
-    if (memory::psramHasHeadroom(bytes, bytes, 0)) {
-      fastStorage = memory::makePsramByteBufferUninitializedNoThrow(bytes);
-    }
-    if (!fastStorage) {
-      LOG_ERR("UC8276C", "OOM: adaptive fast history (%zu bytes), using stock fast", bytes);
-      return false;
-    }
-    fastHistory.reset(fastStorage.get(), bwCommittedMs);
-    return true;
-  }
-
   void clearGrayHistory() {
     grayPlanes.reset();
     previousGray.reset();
@@ -1653,23 +1606,22 @@ class Xuesu300PanelDriver final : public PanelDriver {
     optical = OpticalState::Unknown;
     const bool needReset = !bwRegistersReady;
     bwRegistersReady = false;
-    if (fast && allowAdaptive && refreshProfile != XuesuRefreshProfile::Stock && ensureFastHistory()) {
-      const auto page = fastHistory.plan(previous.data(), framebuffer, millis());
-      const bool rapid = refreshProfile == XuesuRefreshProfile::Rapid;
+    if (fast && allowAdaptive && xuesuUsesAcceleratedFastRefresh(refreshProfile)) {
+      // A preceding stock full/differential pass drives black for 400 ms.
+      // Promote Rapid's first fast turn after that baseline to Clear (W40/B30)
+      // so deep stock black does not leave stubborn first-page ghosting.
+      const bool clear = refreshProfile == XuesuRefreshProfile::Clear || previousNeedsFullClear;
       const bool powered = precharging;
       if (powered && !joinPagePrecharge()) return false;
-      if (rapid) setPanelSpiHz(bus, 10'000'000);
-      const bool ok = driveAdaptivePage(bus, page, rapid, needReset, powered, startMs);
-      if (rapid) setPanelSpiHz(bus, spiHz());  // Release the bus at the board default on every path.
+      setPanelSpiHz(bus, 10'000'000);
+      const bool ok = driveAcceleratedPage(bus, framebuffer, clear, needReset, powered, startMs);
+      setPanelSpiHz(bus, spiHz());  // Release the bus at the board default on every path.
       if (!ok) return false;
-      bwCommittedMs = millis();
-      fastHistory.commit(previous.data(), bwCommittedMs);
+      previousNeedsFullClear = false;
     } else {
       cancelPagePrecharge();
       if (!driveStockBw(bus, framebuffer, previousKnown, fast)) return false;
-      resetFastBaseline();
-      // After an OOM, retry only on a new full/clean baseline or a setting change.
-      if (!fast) fastAllocationAttempted = false;
+      previousNeedsFullClear = true;
     }
     if (framebuffer) {
       std::memcpy(previous.data(), framebuffer, previous.size());
@@ -1682,31 +1634,31 @@ class Xuesu300PanelDriver final : public PanelDriver {
     return true;
   }
 
-  static bool driveAdaptivePage(EpdBus& bus, const xuesuFastPage::Transition& page, bool rapid, bool needReset,
-                                bool powered, uint32_t startMs) {
+  bool driveAcceleratedPage(EpdBus& bus, const uint8_t* framebuffer, bool clear, bool needReset, bool powered,
+                            uint32_t startMs) const {
+    const PageWaveform& lut = clear ? kClearPageWaveform : kRapidPageWaveform;
     // Precharge already installed the power registers and joined PON. A warm
     // standalone page skips the 70 ms reset; an unknown controller requires it.
     if (powered) {
-      writePanelLut(bus, page.extended ? kRapidExtendedPageWaveform : kReadingPageWaveform);
-    } else {
-      const PageWaveform& lut = rapid ? (page.extended ? kRapidExtendedPageWaveform : kRapidPageWaveform)
-                                      : (page.extended ? kExtendedPageWaveform : kFastPageWaveform);
-      if (!preparePanel(bus, lut, kPagePll200Hz, !rapid || needReset)) return false;
+      writePanelLut(bus, lut);
+    } else if (!preparePanel(bus, lut, kPagePll200Hz, needReset)) {
+      return false;
     }
     const uint32_t transferStart = millis();
-    writeComputedPlane(bus, 0x10, [&](size_t i) { return page.oldByte(i); });
-    writeComputedPlane(bus, 0x13, [&](size_t i) { return page.newByte(i); });
-    const uint32_t trigger = millis();
-    const char* kind = rapid ? (page.extended ? "rapid W16" : "rapid W8")
-                             : (page.extended ? "adaptive W16" : "adaptive W8");
-    if (!activatePanel(bus, kind, powered)) return false;
-    if (rapid) {
-      const uint32_t done = millis();
-      LOG_DBG("UC8276C", "Rapid W%u setup=%lu transfer=%lu panel=%lu total=%lu ms precharged=%u",
-              page.extended ? 16U : 8U,
-              static_cast<unsigned long>(transferStart - startMs), static_cast<unsigned long>(trigger - transferStart),
-              static_cast<unsigned long>(done - trigger), static_cast<unsigned long>(done - startMs), powered ? 1U : 0U);
+    writeComputedPlane(bus, 0x10, [&](size_t i) { return previous[i]; });
+    if (framebuffer) {
+      writeComputedPlane(bus, 0x13, [&](size_t i) { return framebuffer[i]; });
+    } else {
+      bus.fillPlane(0x13, 0xff, kHeight, kWidthBytes);
     }
+    const uint32_t trigger = millis();
+    const char* kind = clear ? "clear W40" : "rapid W28";
+    if (!activatePanel(bus, kind, powered)) return false;
+    const uint32_t done = millis();
+    LOG_DBG("UC8276C", "%s setup=%lu transfer=%lu panel=%lu total=%lu ms precharged=%u",
+            clear ? "Clear W40" : "Rapid W28", static_cast<unsigned long>(transferStart - startMs),
+            static_cast<unsigned long>(trigger - transferStart), static_cast<unsigned long>(done - trigger),
+            static_cast<unsigned long>(done - startMs), powered ? 1U : 0U);
     return true;
   }
 
@@ -1777,14 +1729,11 @@ class Xuesu300PanelDriver final : public PanelDriver {
 
   // Single-buffer mode needs a retained OLD plane across the panel's hardware reset.
   std::array<uint8_t, kPlaneBytes> previous;
-  memory::ByteBuffer fastStorage;
-  xuesuFastPage::History fastHistory;
-  uint32_t bwCommittedMs = 0;
-  XuesuRefreshProfile refreshProfile = XuesuRefreshProfile::Rapid;
+  XuesuRefreshProfile refreshProfile = XuesuRefreshProfile::Clear;
   EpdBus* panelBus = nullptr;
   bool precharging = false;
   bool bwRegistersReady = false;
-  bool fastAllocationAttempted = false;
+  bool previousNeedsFullClear = false;
   memory::ByteBuffer grayPlanes;
   memory::ByteBuffer previousGray;
   OpticalState optical = OpticalState::Unknown;

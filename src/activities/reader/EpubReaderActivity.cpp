@@ -2756,7 +2756,7 @@ bool EpubReaderActivity::pageCacheEligible() const {
       SETTINGS.readingBackgroundEnabled) return false;
 #if FREEINK_DEVICE_XUESU_300
   // Legacy clipping positions use the final page count to match highlights.
-  return SETTINGS.xuesuRefreshProfile() == XuesuRefreshProfile::Rapid && !SETTINGS.grayReadingText &&
+  return xuesuUsesAcceleratedFastRefresh(SETTINGS.xuesuRefreshProfile()) && !SETTINGS.grayReadingText &&
          (!section->isBuilding() || !CLIPPINGS.hasClippings());
 #else
   return SETTINGS.textAntiAliasing && !renderer.supportsStripGrayscale() && renderer.supportsTextOnlyCombinedBase();
@@ -2796,7 +2796,7 @@ ReaderPageCacheKey EpubReaderActivity::pageCacheKey(const int page, const int to
 
 uint32_t EpubReaderActivity::idleRenderDelayMs() const {
 #if FREEINK_DEVICE_XUESU_300
-  return pageCacheFailed_ || SETTINGS.xuesuRefreshProfile() != XuesuRefreshProfile::Rapid ||
+  return pageCacheFailed_ || !xuesuUsesAcceleratedFastRefresh(SETTINGS.xuesuRefreshProfile()) ||
                  SETTINGS.grayReadingText || SETTINGS.readingBackgroundEnabled
              ? 0
              : 60;
